@@ -8,3 +8,17 @@ work/
 outputs/
 *.tgz
 *.zip
+
+# Local development and runtime state
+/project.md
+/Codex/
+/DSH/
+/Data/
+/Workspace/
+*.pem
+*.pfx
+*.key
+*.sqlite
+*.sqlite3
+*.db
+*.jsonl
