@@ -1,0 +1,22 @@
+{
+  "name": "taskflow",
+  "version": "@VERSION@",
+  "description": "Manage local workspace tasks with Taskflow.",
+  "license": "MIT",
+  "mcpServers": {
+    "taskflow": {
+      "command": "@PYTHON@",
+      "args": [
+        "-I",
+        "-B",
+        "-X",
+        "utf8",
+        "${CLAUDE_PLUGIN_ROOT}/src/server.py",
+        "--harness",
+        "claude",
+        "--root",
+        "@WORKSPACE@"
+      ]
+    }
+  }
+}

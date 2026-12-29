@@ -11,9 +11,10 @@ const source=new URL('../windows/pack/dsh/',import.meta.url)
 const dir=mkdtempSync(join(tmpdir(),'dsh-p1-'))
 const tools=new Map()
 let route,dispose
-const open=(id,mode)=>tools.get('taskflow_open').execute({mode},{agent:{session:{id,header:{}}}})
-async function panel(id){
- const req=Object.assign(Readable.from([JSON.stringify({id,query:{op:'history'}})]),{
+const call=(id,name,args={})=>tools.get('taskflow_'+name).execute(args,{agent:{session:{id,header:{}}}})
+const open=(id,mode)=>call(id,'open',{mode})
+async function panel(id,query={op:'history'}){
+ const req=Object.assign(Readable.from([JSON.stringify({id,query})]),{
    method:'POST',socket:{remoteAddress:'127.0.0.1'},
    headers:{host:'localhost',origin:'dsh-app://app','content-type':'application/json','x-tf':'sidebar'}
  })
@@ -25,9 +26,21 @@ async function panel(id){
 try{
  cpSync(source,dir,{recursive:true})
  writeFileSync(join(dir,'runtime.json'),JSON.stringify({command:process.execPath,args:['mock.cjs']}))
+ writeFileSync(join(dir,'model-bridge.js'),`export async function createBridge(){return {models:['mock/reviewer'],close(){}}}`)
  writeFileSync(join(dir,'mock.cjs'),`
+ let delivery
  require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
    const {id,params}=JSON.parse(line)
+   const {name,arguments:args}=params
+   const reply=(data,n=id)=>console.log(JSON.stringify({id:n,result:{content:[{text:JSON.stringify(data)}]}}))
+   if(name==='taskflow_delivery'){delivery=id;return}
+   if(args.mode==='waiting')return reply(delivery?process.pid:null)
+   if(args.mode==='release'&&delivery){reply(process.pid,delivery);delivery=null;return reply(process.pid)}
+   if(name==='taskflow_pm_propose'||(name==='taskflow_panel'&&args.op==='propose')){
+      return reply({id:args.plan.nodes[0].id,v:1,phase:'approval',plan:args.plan})
+   }
+   if(name==='taskflow_approve'&&args.id==='run-1')return reply({...args,pid:process.pid,phase:'running'})
+   if(name==='taskflow_approve'||name==='taskflow_status')return console.log(JSON.stringify({id,error:{message:name+' failed'}}))
    console.log('startup noise')
    console.log('null')
    console.log('{}')
@@ -40,8 +53,9 @@ try{
  })
  `)
  const {apply}=await import(pathToFileURL(join(dir,'index.js')))
- apply({tools:{register(t){tools.set(t.name,t)}},webServer:{register(r){route=r;return ()=>{}}},
-   effect(fn){dispose=fn()}})
+ const ctx={tools:{register(t){tools.set(t.name,t)}},webServer:{register(r){route=r;return ()=>{}}},
+   effect(fn){dispose=fn()}}
+ apply(ctx)
  await assert.rejects(open('a','bad'),/MCP 响应格式无效/)
  for(const mode of ['error','failed'])await assert.rejects(open('a',mode),/MCP 错误/)
  const first=Number(await open('a')),second=Number(await open('b'))
@@ -60,6 +74,52 @@ try{
  for(const id of 'tuvwxyz01')await open(id)
  assert.notEqual(Number(await open('busy')),activeSession)
  console.log('DSH host passed: malformed responses, LRU eviction, active-run protection and sidebar reconnect')
+
+ // Keep seven requests outstanding. Only the reviewing session looks idle to the old LRU.
+ const held=Array.from({length:7},(_,i)=>'delivery-'+i)
+ const deliveries=Promise.allSettled(held.map(id=>call(id,'delivery')))
+ const env=process.env
+ try{
+   const pids=await Promise.all(held.map(id=>open(id,'waiting')))
+   assert(pids.every(pid=>Number(pid)>0))
+   process.env={...env,TF_ENABLE_AGENT_WORKER:'1',TF_AGENT_ENDPOINT:''}
+   ctx.llm={}
+   const pid=Number(await open('approval'))
+   const plan=id=>({nodes:[{id,who:'manager',seconds:1,task:'inspect'}]})
+   async function underPressure(propose){
+      let started,resume
+      const waiting=new Promise(resolve=>started=resolve),gate=new Promise(resolve=>resume=resolve)
+      ctx.llm.stream=async function*(){
+         started()
+         await gate
+         yield {type:'block-end',block:{type:'text',text:'{"decision":"approve","reason":"safe"}'}}
+         yield {type:'finish',reason:{kind:'stop'}}
+      }
+      const result=propose()
+      try{
+         await Promise.race([waiting,result.then(()=>assert.fail('review skipped'))])
+         assert.equal(Number(await open('approval')),pid)
+         await call('pressure','pm_context')
+      }finally{resume()}
+      return result
+   }
+   const approved=JSON.parse(await underPressure(()=>call('approval','pm_propose',{plan:plan('run-1')})))
+   assert.equal(approved.autoReview.decision,'approve')
+   assert.deepEqual([approved.id,approved.v,approved.phase,approved.pid],['run-1',1,'running',pid])
+   assert.equal(JSON.parse(await open('approval','review')).pid,pid)
+   await assert.rejects(underPressure(()=>panel('approval',{op:'propose',plan:plan('fail')})),/taskflow_status failed/)
+   await call('pressure','pm_context')
+   const next=Number(await open('approval'))
+   assert.notEqual(next,pid)
+   const cyclic={}
+   cyclic.self=cyclic
+   await assert.rejects(call('approval','pm_context',cyclic),TypeError)
+   await Promise.all(['pressure','extra'].map(id=>call(id,'pm_context')))
+   assert.notEqual(Number(await open('approval')),next)
+   assert.deepEqual(await Promise.all(held.map(id=>open(id,'release'))),pids)
+   assert.deepEqual(await deliveries,pids.map(value=>({status:'fulfilled',value})))
+   console.log('DSH host passed: concurrent deliveries, approval under LRU pressure and failure cleanup')
+ }finally{process.env=env}
 }finally{
  dispose?.()
  rmSync(dir,{recursive:true,force:true,maxRetries:5})

@@ -1,5 +1,5 @@
 """Deterministic, offline Windows package. Run from repository root."""
-import sys,zipfile,hashlib,json
+import sys,zipfile,hashlib,json,os,tempfile
 from pathlib import Path as P
 plugin=P('p1/codex/plugins/taskflow')
 sys.path.insert(0,str((plugin/'src').resolve()))
@@ -24,7 +24,15 @@ with zipfile.ZipFile(py) as runtime:
         if not f.endswith('/'):inputs['python/'+f]=runtime.read(f)
 inputs['bundle.json']=json.dumps({'version':VERSION,'sha256':{k:sha(v) for k,v in sorted(inputs.items())}},indent=1).encode()
 out=P(sys.argv[2]);out.parent.mkdir(exist_ok=True,parents=True)
-with zipfile.ZipFile(out,'x') as z:
-    for k,b in sorted(inputs.items()):
-        z.writestr(zipfile.ZipInfo(k),b,compress_type=zipfile.ZIP_DEFLATED,compresslevel=6)
+if os.path.lexists(out):raise FileExistsError(out)
+tmp=tempfile.NamedTemporaryFile(dir=out.parent,delete=False)
+try:
+    with tmp,zipfile.ZipFile(tmp,'w') as z:
+        for k,b in sorted(inputs.items()):
+            z.writestr(zipfile.ZipInfo(k),b,compress_type=zipfile.ZIP_DEFLATED,compresslevel=6)
+    # Publish without replacing an output created by another build.
+    if os.name=='nt':os.rename(tmp.name,out)
+    else:os.link(tmp.name,out)
+finally:
+    P(tmp.name).unlink(missing_ok=True)
 print(VERSION,len(inputs),out,sha(out.read_bytes()))

@@ -119,7 +119,8 @@ class Recovery(unittest.TestCase):
         z=self.finish(self.begin(p))
         for phase in ('review','delivered'):
             self.assertEqual(z['phase'],phase)
-            self.files['out.txt']='external '+phase
+            output=self.e.root/'out.txt'
+            output.write_text('external '+phase)
             for flag in (False,1):
                 self.call('revise',z,plan=p,rebase=flag,err='conflict')
             q=self.call('revise',z,plan=p,rebase=True)
@@ -127,7 +128,7 @@ class Recovery(unittest.TestCase):
             self.assertFalse(self.queue)
             with self.e.tx() as db:
                 state=self.e.get(db,q['id'])
-            self.assertEqual(state['base'],self.files)
+            self.assertEqual(state['base'],{'out.txt':'external '+phase})
             self.assertEqual(set(state['done']),{'independent'})
             self.assertNotIn('rebase',state['plan'])
             event=next(e for e in reversed(state['events']) if e['event']=='plan')
@@ -136,15 +137,20 @@ class Recovery(unittest.TestCase):
             z=self.finish(q)
             z=self.call('merge',z,revision=z['revision'])
             self.assertEqual(z['phase'],'delivered')
-            self.assertEqual(self.files['out.txt'],'7')
+            self.assertEqual(output.read_text(),'7')
 
+    @unittest.skipUnless(os.name=='nt','Win32 OpenProcess error codes')
     def test_unreadable_process_identity(self):
         # Access to the System process depends on the runner's privileges.
         for error in (5,87):
             with self.subTest(error=error), patch.object(leases.ctypes,'WinDLL') as dll, \
                     patch.object(leases.ctypes,'get_last_error',return_value=error):
                 dll.return_value.OpenProcess.return_value=None
-                self.assertIsNone(real_birth(4))
+                if error == 5:
+                    with self.assertRaises(PermissionError):
+                        real_birth(4)
+                else:
+                    self.assertIsNone(real_birth(4))
                 dll.return_value.OpenProcess.assert_called_once_with(0x101000,False,4)
 
     def test_recycled_pid_pump(self):

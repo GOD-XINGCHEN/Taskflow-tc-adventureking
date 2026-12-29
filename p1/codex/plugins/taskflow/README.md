@@ -1,6 +1,8 @@
 # TaskFlow for Codex
 
-Windows 11 x64 · Python 3.13+ · [Setup and workspace binding](https://github.com/tc-adventureking/Taskflow/blob/v1.1.6/README.en.md#codex)
+Python 3.13+ · Windows uses python.exe. For Linux and macOS, build the local marketplace from the source repository with tools/build_codex.py on the target system.
+
+每个新任务会提示经理主动询问一次模型授权，说明并发数和额度影响。已明确答复时不重复问。当前会话可以独立执行。
 
 Codex stores a project root per host thread. Call taskflow_bind_workspace with the absolute project directory as root before proposing a plan. Check the resolved root with taskflow_pm_context. Unfinished runs block changes. DSH retains its host-provided directory.
 

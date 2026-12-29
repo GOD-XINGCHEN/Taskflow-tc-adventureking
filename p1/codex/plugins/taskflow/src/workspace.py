@@ -27,6 +27,7 @@ def install(opt,meta,emit):
     sha=hashlib.sha256(script).hexdigest()
     cli=None
     if opt.codex:
+        need(os.name=='nt','windows_sandbox_required')
         cli=pathcheck(opt.codex.absolute()).resolve(strict=True)
         need(cli.name.lower()=='codex.exe' and cli.is_file(),'tool_host')
         need(not cli.is_relative_to(Path(meta['workspace'])),'tool_scope')
@@ -44,6 +45,7 @@ def resolve(store,name):
     need(hashlib.sha256(code).hexdigest()==sha and rec['name']==name,'tool_changed')
     exe=config.get('executable')
     if rec['host']=='codex':
+        need(os.name=='nt','windows_sandbox_required')
         need(exe and Path(exe).is_file() and hashfile(Path(exe))==rec['binary'],'tool_host')
     else:need(rec['host']=='local' and not exe,'tool_host')
     return dict(**rec,version=digest(rec)),code,exe

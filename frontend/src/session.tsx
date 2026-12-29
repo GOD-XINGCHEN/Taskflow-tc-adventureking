@@ -45,7 +45,7 @@ export function SessionLine({ data, open }: { data: Native; open: () => void }) 
         {states[data.state]}
       </span>
       <span>{data.question || latest?.body || '当前任务会话'}</span>
-      {data.tools != null && <small>{number(data.tools)} 次工具调用</small>}
+      {data.tools != null && <small>{number(data.tools)} 次执行尝试</small>}
       <ChevronRight />
     </button>
   )

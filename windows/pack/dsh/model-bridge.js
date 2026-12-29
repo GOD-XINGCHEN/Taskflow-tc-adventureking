@@ -2,10 +2,20 @@ import {createServer} from 'node:http'
 import {randomBytes,randomUUID} from 'node:crypto'
 import {once} from 'node:events'
 
-export async function discover(llm) {
- const routes=new Map()
- const groups=await Promise.allSettled(llm.listProviders().map(async ({id:provider})=>{
-   const models=await llm.listModels(provider)
+async function listWithinDeadline(read){
+ let timer
+ try{
+   return await Promise.race([read(),new Promise((_,reject)=>{
+     timer=setTimeout(()=>reject(Error('DSH model discovery timeout')),1500)
+   })])
+ }finally{clearTimeout(timer)}
+}
+
+async function discoverCatalog(llm,providers,previous) {
+ const routes=new Map(previous)
+ providers??=await listWithinDeadline(()=>llm.listProviders())
+ const groups=await Promise.allSettled(providers.map(async ({id:provider})=>{
+   const models=await listWithinDeadline(()=>llm.listModels(provider))
    return models.filter(m=>m.available!==false && m.supportsTools!==false && m.capabilities?.tools!==false)
      .map(m=>({provider,model:m.id}))
  }))
@@ -15,7 +25,12 @@ export async function discover(llm) {
    const key=encodeURIComponent(provider)+'/'+model
    if(key.length<=256 && !/[\x00-\x1f]/.test(key) && key.trim()===key)routes.set(key,route)
  }
- return routes
+ const failed=providers.filter((_,i)=>groups[i].status==='rejected')
+ return {routes,failed}
+}
+
+export async function discover(llm) {
+ return (await discoverCatalog(llm)).routes
 }
 
 async function generate(llm,route,sessionId,body,signal){
@@ -60,7 +75,10 @@ async function generate(llm,route,sessionId,body,signal){
 // A fresh, unparented conversation per attempt. History travels with the
 // authenticated worker request; no persistent desktop Agent is registered.
 export async function createBridge(llm){
- const routes=await discover(llm)
+ return serve(llm,await discoverCatalog(llm))
+}
+
+async function serve(llm,{routes,failed}){
  if(!routes.size)return
  const key=randomBytes(32).toString('hex')
  const active=new Map()
@@ -141,7 +159,14 @@ export async function createBridge(llm){
      return {...reply,reviewSession:id}
    }finally{await release(slot,ok)}
  }
- return {models,withReviewer,close(){
+ async function retryModels(current){
+   if(stopped||!failed.length)return
+   // Keep the live routes intact until a larger catalog can replace them.
+   const next=await discoverCatalog(current,failed,routes)
+   if(next.routes.size>routes.size)return serve(current,next)
+   failed=next.failed
+ }
+ return {models,withReviewer,retryModels:failed.length?retryModels:undefined,close(){
    stopped=true
    server.close();server.closeAllConnections()
    return Promise.allSettled([...active.values()].map(s=>release(s)))

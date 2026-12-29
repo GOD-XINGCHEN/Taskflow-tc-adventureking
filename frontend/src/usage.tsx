@@ -10,7 +10,7 @@ type Meter = {
   unknownByField?:Record<string,string[]>, unknownCredits?:string[]
 }
 const roles: [Role,string][] = [['node','独立 Worker 节点'],['manager','经理上报'],['route','路线用量上报']]
-const known=(x:number|null|undefined)=>x==null?'未上报':countTokens(x)
+const known=(x:number|null|undefined)=>x==null?'未上报':Number.isInteger(x)?countTokens(x):String(x)
 function total(row?:RoleMeter) {
   return row?.input!=null&&row.output!=null?row.input+row.output:null
 }

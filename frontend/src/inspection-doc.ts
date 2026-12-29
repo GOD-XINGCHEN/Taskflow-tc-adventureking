@@ -21,18 +21,25 @@ export const probe = `function innerProbe(nonce,button,watch){
    if(typeof value==='string')return call(trim,value)
  }
  const read=()=>text(call(query,doc,watch))
+ let pending
+ const finish=sample=>{
+   if(sample!==pending)return
+   pending=undefined
+   if(!call(getHidden,doc))send({nonce,before:sample.before,after:read(),button},'*')
+ }
  call(listen,window,'click',e=>{
    // Browsers commonly expose isTrusted as an unforgeable own property.
    if(!(getTrusted ? call(getTrusted,e) : e.isTrusted) || call(getHidden,doc))return
+   // Finish the previous observation before this click can change the page.
+   if(pending)finish(pending)
    const raw=call(getTarget,e)
    if(!call(isInstance,node,raw))return
    const el=call(isInstance,element,raw) ? raw : call(getParent,raw)
    if(!el || text(call(closest,el,'button,[role=button]'))!==button)return
    const before=read()
    if(before===undefined)return
-   delay(()=>{
-     if(!call(getHidden,doc))send({nonce,before,after:read(),button},'*')
-   },300)
+   const sample=pending={before}
+   delay(()=>finish(sample),300)
  },true)
 }`
 

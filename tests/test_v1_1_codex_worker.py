@@ -1,4 +1,4 @@
-"""Real Windows process trees, simulated CLI. No model calls."""
+"""Real process trees, simulated CLI. No model calls."""
 import os
 from pathlib import Path
 import subprocess
@@ -21,7 +21,13 @@ from pathlib import Path
 prompt=sys.stdin.buffer.read().decode()
 task=sys.argv[1]
 assert task in prompt and 'TF_SECRET' not in os.environ
-if task=='tree':
+if task=='refs':
+    assert 'LAST_SELECTED_LINE' in prompt and 'OMIT_LINE' not in prompt
+    assert 'large.txt' in prompt and 'a'*20000 not in prompt
+    assert not Path('partial.txt').exists()
+    assert len(Path('large.txt').read_bytes()) == 20000
+    Path(sys.argv[3]).write_text('seen')
+elif task=='tree':
     p=subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(90)'])
     Path('pid').write_text(str(p.pid))
     time.sleep(90)
@@ -48,8 +54,13 @@ elif task=='stderr_stream':
     print('tokens used\\n4,321', file=sys.stderr, flush=True)
     Path(sys.argv[3]).write_text('S')
     print('streamed')
+elif task=='delay':
+    started=time.monotonic_ns()
+    time.sleep(1)
+    ended=time.monotonic_ns()
+    Path(sys.argv[3]).write_text(f'{os.getpid()} {started} {ended}')
+    print('done')
 else:
-    if task=='delay':time.sleep(1)
     print('model: gpt-6.3-astra\\nreasoning effort: low', file=sys.stderr, flush=True)
     Path(sys.argv[3]).write_text('A')
     Path('extra').write_text('ignored')
@@ -94,6 +105,14 @@ class Test(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def test_long_reference_preserves_later_excerpt(self):
+        self.mock()
+        (self.root/'large.txt').write_text('a'*20000)
+        (self.root/'partial.txt').write_text('OMIT_LINE\nLAST_SELECTED_LINE')
+        self.start(node(task='refs', read=['a','z']), refs={
+            'a':dict(path='large.txt'), 'z':dict(path='partial.txt', start=2, count=1)})
+        self.assertEqual(self.wait()['done']['a']['files']['a'], 'seen')
+
     def start(self, *nodes, **opts):
         self.s = self.e.call('start', dict(plan=dict(nodes=list(nodes), authorizeModels=True, **opts)))
         self.assertEqual(self.s['phase'], 'approval')
@@ -114,8 +133,9 @@ class Test(unittest.TestCase):
         self.fail(str(s['attempts']))
 
     def test_discovery(self):
-        exe = self.base / 'codex.exe'
+        exe = self.base / ('codex.exe' if os.name=='nt' else 'codex')
         exe.touch()
+        exe.chmod(0o700)
         with patch.dict(os.environ, TF_ENABLE_CODEX_WORKER='0', TF_CODEX_BIN=str(exe)), \
                 patch.object(subprocess, 'run') as probe:
             self.assertEqual(discovery.codex_info()['reason'], 'disabled')
@@ -183,9 +203,20 @@ class Test(unittest.TestCase):
         self.assertIn('apps = false',cfg)
         self.assertIn('browser_use = false',cfg)
         self.assertIn('computer_use = false',cfg)
+        for flag in ('plugins','remote_plugin','skill_mcp_dependency_install','daemon_auto_start'):
+            self.assertIn(flag+' = false',cfg)
         self.assertNotIn('mcp_servers',cfg)
         self.assertNotIn('evil',cfg)
         self.assertFalse((iso/'plugins').exists())
+
+    @unittest.skipUnless(os.name=='nt','Windows extended paths')
+    def test_long_worker_cache_cleanup(self):
+        home = self.store/'cache'
+        target = Path('\\\\?\\'+str(home))/'plugins'/('a'*122)/('b'*120)
+        target.mkdir(parents=True)
+        (target/'tool.json').write_text('{}')
+        sandbox.cleanup_sandbox(home)
+        self.assertFalse(home.exists())
 
     def test_sandbox_secret_content_scan(self):
         (self.root/'safe.py').write_text('x = 1\n')
@@ -280,8 +311,16 @@ class Test(unittest.TestCase):
         self.start(node('a','delay'),node('b','delay'),explicit='multi')
         s=self.wait()
         elapsed=time.monotonic()-start
-        print('parallel seconds',round(elapsed,3))
-        self.assertLess(elapsed,1.8)
+        # Compare the actual work intervals on the shared monotonic clock.
+        # Sandbox preparation and cleanup are not part of either one-second job.
+        rows = [tuple(map(int, s['done'][k]['files'][k].split())) for k in ('a','b')]
+        pids, starts, ends = zip(*rows)
+        overlap = (min(ends) - max(starts)) / 1e9
+        span = (max(ends) - min(starts)) / 1e9
+        print(f'parallel seconds {elapsed:.3f}, work {span:.3f}, overlap {overlap:.3f}')
+        self.assertEqual(len(set(pids)), 2)
+        self.assertGreater(overlap, 0)
+        self.assertLess(span, 1.8)
         self.assertEqual(len({a['pid'] for a in s['attempts']}),2)
 
     def test_merge(self):

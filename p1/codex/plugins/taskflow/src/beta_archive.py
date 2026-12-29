@@ -10,7 +10,7 @@ def clean(p):
     p=p.absolute()
     for part in (p,*p.parents):
         require(not part.is_symlink() and not part.is_junction(),'linked archive')
-        if part.exists():require(not part.stat().st_file_attributes&stat.FILE_ATTRIBUTE_REPARSE_POINT,'reparse point')
+        if part.exists():require(not getattr(part.stat(),'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT,'reparse point')
     return p.resolve()
 def separate(path,others):
     for reserved in others:
@@ -20,7 +20,14 @@ def sha(path):
 def inventory(path):
     result={}
     require(clean(path).is_dir(),'run directory')
-    for p in path.rglob('*'):
+    # Path.rglob silently skips unreadable directories. An incomplete inventory
+    # cannot be used as evidence that a snapshot is complete.
+    def entries(folder):
+        for child in folder.iterdir():
+            yield child
+            if child.is_dir():
+                yield from entries(child)
+    for p in entries(path):
         require(clean(p).is_relative_to(path),'outside')
         key=p.relative_to(path).as_posix()
         if p.is_dir():result[key]=None

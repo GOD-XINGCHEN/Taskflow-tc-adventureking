@@ -8,6 +8,12 @@ import shutil
 import subprocess
 from functools import lru_cache
 from pathlib import Path
+from deployment import codex_home
+
+
+def _windows_apps():
+    base = os.getenv('ProgramW6432') or os.getenv('ProgramFiles') or r'C:\Program Files'
+    return Path(base) / 'WindowsApps'
 
 
 def _candidates():
@@ -15,33 +21,45 @@ def _candidates():
         yield 'env', Path(os.environ['TF_CODEX_BIN'])
         return  # Invalid explicit configuration fails closed.
     if os.name == 'nt' and os.getenv('SYSTEMROOT'):
-        yield from (('windowsapps', p) for p in sorted(Path(r'C:\Program Files\WindowsApps').glob(
-            'OpenAI.Codex_*/app/resources/codex.exe'), reverse=True))
-    if os.getenv('USERPROFILE'):
+        roots = [_windows_apps()]
+        if os.getenv('ProgramFiles'):
+            roots.append(Path(os.getenv('ProgramFiles')) / 'WindowsApps')
+        for directory in dict.fromkeys(roots):
+            yield from (('windowsapps', p) for p in sorted(directory.glob(
+                'OpenAI.Codex_*/app/resources/codex.exe'), reverse=True))
+    if os.name == 'nt' and os.getenv('USERPROFILE'):
         extensions = Path(os.environ['USERPROFILE']) / '.vscode/extensions'
         yield from (('vscode', p) for p in sorted(extensions.glob(
             'openai.chatgpt-*/bin/windows-x86_64/codex.exe'), reverse=True))
-    for name in ('codex.exe', 'codex'):
+    for name in (('codex.exe', 'codex') if os.name == 'nt' else ('codex',)):
         found = shutil.which(name)
         if found:
             yield 'path', Path(found)
 
 
 @lru_cache(maxsize=16)
+def _probe_version(exe, mtime, flag):
+    args = [str(exe), '--version']
+    probe = subprocess.run(args, capture_output=True, timeout=5,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    if probe.returncode != 0:
+        raise subprocess.CalledProcessError(probe.returncode, args)
+    return probe.stdout.decode('utf8', 'replace').strip().split()[-1][:128]
+
+
 def _version(exe, mtime, flag):
+    # Convert failures outside the cache so transient errors can be retried.
     try:
-        probe = subprocess.run([str(exe), '--version'], capture_output=True, timeout=5,
-                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        if probe.returncode == 0:
-            return probe.stdout.decode('utf8', 'replace').strip().split()[-1][:128]
+        return _probe_version(exe, mtime, flag)
     except (OSError, subprocess.SubprocessError, IndexError):
-        pass
-    return None
+        return None
+
+
+_version.cache_clear = _probe_version.cache_clear
 
 
 def _codex_defaults():
-    base = Path(os.environ['CODEX_HOME']) if os.getenv('CODEX_HOME') else (
-        Path(os.environ['USERPROFILE']) / '.codex' if os.getenv('USERPROFILE') else None)
+    base = codex_home()
     if not base:
         return None, None
     cfg = base / 'config.toml'
@@ -69,7 +87,8 @@ def _discover():
         info['source'] = source
         reason = 'invalid_binary'
         try:
-            if (not exe.is_absolute() or '..' in exe.parts or exe.name.lower() != 'codex.exe'
+            if (not exe.is_absolute() or '..' in exe.parts
+                    or (exe.name.lower() != 'codex.exe' if os.name=='nt' else exe.name != 'codex' or not os.access(exe,os.X_OK))
                     or any(p.is_symlink() or p.is_junction() for p in (exe, *exe.parents))
                     or not exe.is_file()):
                 continue

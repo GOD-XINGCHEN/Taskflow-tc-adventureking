@@ -18,12 +18,32 @@ def contain():
     # Process owns the handle until termination.
 def scan():
     files={}
-    for f in jobdir.rglob('*'):
-        need(not f.is_symlink() and not f.is_junction(),'tool_link')
-        if f.is_dir():continue
-        need(f.is_file() and f.stat().st_nlink==1 and f.stat().st_size<=4000000,'tool_output')
-        files[f.relative_to(jobdir).as_posix()]=hashlib.sha256(f.read_bytes()).hexdigest()
+    # rglob can silently skip unreadable directories during output verification.
+    pending=[jobdir]
+    while pending:
+        for f in pending.pop().iterdir():
+            need(not f.is_symlink() and not f.is_junction(),'tool_link')
+            if f.is_dir():
+                pending.append(f)
+                continue
+            need(f.is_file() and f.stat().st_nlink==1 and f.stat().st_size<=4000000,'tool_output')
+            files[f.relative_to(jobdir).as_posix()]=hashlib.sha256(f.read_bytes()).hexdigest()
     return files
+def _check_outputs(added,files):
+    expected={'out/'+k for k in files}
+    need(len(added)==len(expected),'tool_outputs')
+    unmatched={}
+    for name in added-expected:
+        unmatched.setdefault(name.casefold(),set()).add(name)
+    for key in expected-added:
+        # Only consume a differently spelled entry if it is the declared file.
+        candidates=unmatched.get(key.casefold(),set())
+        try:
+            match=next((name for name in candidates if (jobdir/key).samefile(jobdir/name)),None)
+        except OSError:
+            match=None
+        need(match is not None,'tool_outputs')
+        candidates.remove(match)
 def run_codex(exe,cmd,write,meta,brief):
     home=root/'codex-home';home.mkdir()
     env=dict(os.environ,CODEX_HOME=str(home))
@@ -70,14 +90,17 @@ def run_codex(exe,cmd,write,meta,brief):
         meta['deniedWrite']=True
         result=call('command/exec',dict(command=cmd,cwd=str(jobdir),timeoutMs=12000,sandboxPolicy=rw if write else ro))
         need(result['exitCode']==0,'tool_exit')
-        need(len(result['stdout'].encode())<=128000,'tool_output')
         return result['stdout']
     finally:
         proc.stdin.close()
         try:proc.wait(4)
         except subprocess.TimeoutExpired:proc.kill();proc.wait()
 def execute(payload,meta):
-    contain()
+    if os.name=='nt':
+        contain()
+    else:
+        # A Windows app-server grant must never fall back to an unrestricted command.
+        need(not payload['exe'],'windows_sandbox_required')
     jobdir.mkdir()
     output=jobdir/'out';output.mkdir()
     data=payload['job']
@@ -106,21 +129,28 @@ def execute(payload,meta):
     if payload['exe']:
         brief='taskflow-'+hashlib.sha256(body).hexdigest()[:20]+' '+payload['task'][:300]
         raw=run_codex(payload['exe'],cmd,bool(payload['files']),meta,brief)
-    else:
+    elif os.name=='nt':
         proc=subprocess.Popen(cmd,cwd=jobdir,stdin=subprocess.DEVNULL,stdout=-1,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
         meta['toolPid']=proc.pid
         raw=proc.communicate(timeout=12)[0]
         need(not proc.returncode,'tool_exit')
+    else:
+        sys.path.insert(0,str(Path(__file__).resolve().parent))
+        from posix_tree import process_tree
+        with process_tree(cmd,cwd=jobdir,stdin=subprocess.DEVNULL,stdout=-1,stderr=subprocess.DEVNULL) as proc:
+            meta['toolPid']=proc.pid
+            raw=proc.communicate(timeout=12)[0]
+            need(not proc.returncode,'tool_exit')
     after=scan()
     need(all(after.get(k)==v for k,v in initial.items()),'tool_modified_inputs')
-    need(set(after)-set(initial)=={'out/'+k for k in payload['files']},'tool_outputs')
+    _check_outputs(set(after)-set(initial),payload['files'])
     if isinstance(raw,str):raw=raw.encode()
     raw,sep,trailer=raw.rpartition(marker.encode())
     need(sep,'tool_trace')
     observed=json.loads(trailer)
     meta['reads']={k:v for k,v in observed.items() if initial.get(k)==v}
-    if payload['files']:return {k:(output/k).read_bytes().decode('utf8') for k in payload['files']}
     need(len(raw)<=128000,'tool_output')
+    if payload['files']:return {k:(output/k).read_bytes().decode('utf8') for k in payload['files']}
     return json.loads(raw)['value']
 if __name__=='__main__':
     meta={}

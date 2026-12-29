@@ -15,23 +15,38 @@ export function Reader({text}:{text:string}){
    img:({alt})=><span>{alt||'图片'}</span>,a:({children,href})=>href&&/^https?:\/\//i.test(href)?<a href={href} target="_blank" rel="noopener noreferrer">{children}</a>:<span>{children}</span>
  }}>{text}</Markdown></div>
 }
-export function Facts({value,depth=0}:{value:any,depth?:number}){
- const data=decode(value)
- if(data==null)return <small>未提供</small>
+export function Facts({value,depth=0,file=false}:{value:any,depth?:number,file?:boolean}){
+ const data=file&&depth===0?decode(value):value
+ if(data==null)return <small>{file&&data===null?'null':'未提供'}</small>
  if(typeof data==='boolean')return <span>{data?'是':'否'}</span>
- if(typeof data!=='object')return <span>{String(data)}</span>
- const items=Object.entries(data).filter(([,v])=>v!=null)
- if(!items.length)return <small>暂无内容</small>
+ if(typeof data!=='object')return <span style={{whiteSpace:'pre-wrap'}}>{String(data)}</span>
+ const items=Object.entries(data).filter(([,v])=>file||v!=null)
+ if(!items.length)return <small>{file?JSON.stringify(data):'暂无内容'}</small>
  if(depth>10)return <small>已折叠深层数据</small>
  return <div className="tf-facts">{items.map(([k,v])=>{
-   const nested=typeof decode(v)==='object'
-   const key=Array.isArray(data)?'第 '+(Number(k)+1)+' 项':labels[k]||k
-   return nested?<details key={k} open={depth<1 && items.length<5}><summary>{key}</summary><Facts value={v} depth={depth+1}/></details>:
-    <div key={k}><small>{key}</small><Facts value={v} depth={depth+1}/></div>
+   const nested=v!==null&&typeof v==='object'
+   const key=Array.isArray(data)?'第 '+(Number(k)+1)+' 项':file?k:labels[k]||k
+   const keyStyle=file?{whiteSpace:'pre-wrap' as const}:undefined
+   return nested?<details key={k} open={depth<1 && items.length<5}><summary style={keyStyle}>{key}</summary><Facts value={v} file={file} depth={depth+1}/></details>:
+    <div key={k}><small style={keyStyle}>{key}</small><Facts value={v} file={file} depth={depth+1}/></div>
  })}</div>
 }
+function needsRawJson(text:string){
+ // Skip quoted strings and count digits on both sides of the decimal point before parsing.
+ for(const [token] of text.matchAll(/"(?:[^"\\]|\\.)*"|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)){
+   if(token[0]==='"')continue
+   if(/[eE]/.test(token)||token.replace('.','').replace(/^0/,'').length>=16)return true
+ }
+ return false
+}
 function Preview({name,value}:{name:string,value:any}){
- if(typeof value!=='string'||/\.json$/i.test(name)||typeof decode(value)==='object')return <Facts value={value}/>
+ if(typeof value!=='string')return <Facts value={value} file/>
+ if(/\.json$/i.test(name)||(!name&&/^\s*[\[{]/.test(value))){
+   if(needsRawJson(value))return <pre className="tf-code"><code>{value}</code></pre>
+   if(name)return <Facts value={value} file/>
+   const data=decode(value)
+   if(typeof data==='object')return <Facts value={data} file/>
+ }
  if(!name||/\.md(x|own)?$|\.markdown$/i.test(name))return <Reader text={value}/>
  return <pre className="tf-code"><code>{value}</code></pre>
 }
@@ -46,7 +61,7 @@ export function Artifacts({s,n,save}:{s:State,n:Task,save:(name:string,text:stri
  return <div className="tf-art">
   <div className="tf-kicker">{report?(s.phase==='delivered'?'交付报告':'报告预览'):'节点产物'} · v{row?.v??s.v}</div>
   {!report&&names.length>0&&(row?.summary||note?.text)&&<Preview name="" value={row?.summary||note.text}/> }
-  {current?<><div className="tf-file"><FileText size={16}/>{names.length>1?<select aria-label="选择文件" value={current} onChange={e=>pick(e.target.value)}>{names.map(path=><option key={path}>{path}</option>)}</select>:<strong>{current}</strong>}
+  {current?<><div className="tf-file"><FileText size={16}/>{names.length>1?<select aria-label="选择文件" style={{whiteSpace:'pre'}} value={current} onChange={e=>pick(e.target.value)}>{names.map(path=><option key={path} value={path} label={path}>{path}</option>)}</select>:<strong style={{whiteSpace:'pre-wrap'}}>{current}</strong>}
     <button title="下载文件" aria-label="下载文件" onClick={()=>save(current.split('/').at(-1)!,files[current])}><Download size={15}/></button></div>
     <Preview name={current} value={files[current]}/></>:row?<Preview name="" value={row.value}/>:<p className="tf-quiet">{report?(s.error?'审核未通过，请查看验收详情。':'全部分支通过审核后生成 output.md。'):'当前节点还没有通过检查的产物。'}</p>}
  </div>
@@ -59,10 +74,11 @@ function Checks({rows}:{rows:any[]}){
 }
 export function More({tab,s,attempts,n}:{tab:string,s:State,attempts:any[],n:Task}){
  const usage=s.usage.filter(x=>attempts.some(a=>a.id===x.attempt))
- const total=(k:string)=>usage.length&&usage.every(x=>typeof x[k]==='number')?usage.reduce((v,x)=>v+x[k],0).toLocaleString():'—'
+ const complete=attempts.every(a=>!a.provider||a.notSent||(!s.meter?.missing?.includes(a.id)&&usage.some(u=>u.attempt===a.id)))
+ const total=(k:string)=>complete&&usage.length&&usage.every(x=>typeof x[k]==='number')?usage.reduce((v,x)=>v+x[k],0).toLocaleString():'—'
  if(tab==='用量')return <><div className="tf-kicker">当前节点 · Token</div><div className="tf-stats">{['input','output','cached'].map(k=><div key={k}><small>{labels[k]}</small><b>{total(k)}</b></div>)}</div><small>— 表示未上报或数据不完整</small><h3>本节点明细</h3><Facts value={usage}/><h3>流程合计</h3><Facts value={s.meter}/></>
  if(tab==='验收')return <>{!n.systemReview&&<><h3>节点检查</h3><Checks rows={attempts.flatMap(a=>a.checks||[])}/></>}<h3>最终集成检查</h3>{s.integrationGap&&<p className="err">{s.integrationGap}</p>}<Checks rows={s.checks||[]}/><details><summary>验收依据</summary><Facts value={{required:s.plan.required,observation:s.observation,revision:s.revision,concerns:s.concerns,checks:s.checks}}/></details></>
  const events=tab==='事件'
  const rows=(events?s.events:attempts).slice().reverse()
- return <><div className="tf-kicker">{events?'流程事件':'执行记录'} · {rows.length}</div><div className="tf-timeline">{rows.map((a,i)=><details key={i}><summary><small>{a.at||a.start?clock(a.at||a.start):'—'} · v{a.v??s.v}</small>{events?(labels[a.event]||a.event)+' '+(a.node||''):'第 '+(rows.length-i)+' 次 · '+(a.error?'失败':a.end?'完成':'执行中')}</summary><Facts value={a}/></details>)}{!rows.length&&<p className="tf-quiet">尚无记录</p>}</div></>
+ return <><div className="tf-kicker">{events?'流程事件':'执行记录'} · {rows.length}</div><div className="tf-timeline">{rows.map((a,i)=><details key={events?`event:${rows.length-i}`:`attempt:${a.id??rows.length-i}`}><summary><small>{a.at||a.start?clock(a.at||a.start):'—'} · v{a.v??s.v}</small>{events?(labels[a.event]||a.event)+' '+(a.node||''):'第 '+(rows.length-i)+' 次 · '+(a.error?'失败':a.end?'完成':'执行中')}</summary><Facts value={a}/></details>)}{!rows.length&&<p className="tf-quiet">尚无记录</p>}</div></>
 }

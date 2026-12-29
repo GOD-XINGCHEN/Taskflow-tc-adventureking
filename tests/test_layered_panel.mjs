@@ -24,6 +24,11 @@ for(const width of legacy?[1240,425]:[1240,425,360]){
  await page.evaluate(({html,client,graph})=>{
    const nodes=graph.map(([id,...needs])=>({id,needs,title:'任务 '+id,task:id,who:'manager'}))
    const s=window.run={id:'mock',v:1,phase:'running',plan:{nodes,name:'布局回归'},running:[nodes[0].id],done:{},refresh:{},awaiting:{},attempts:[],events:[],mail:[],usage:[],progress:[0,nodes.length],meter:{reported:{}},decision:{}}
+   if(nodes[1].id==='b'){
+     Object.assign(nodes[1],{skills:['style'],plugins:['greet'],pluginCalls:[{plugin:'read',id:'summary'}]})
+     s.nodeGrants={b:{skills:{style:'hash'},plugins:{greet:'hash',read:'hash'}}}
+     s.attempts.push({node:'b',v:1,id:'fixture',pluginCalls:[{plugin:'greet',ok:true,bytes:12}]})
+   }
    const f=document.querySelector('iframe')
    if(client){
      let App
@@ -131,6 +136,10 @@ for(const width of legacy?[1240,425]:[1240,425,360]){
  assert.deepEqual(await positions(),moved)
  await node.click()
  await detail.waitFor()
+ if(!legacy){
+   const panel=await f.getByRole('region',{name:'节点能力'}).innerText()
+   for(const value of ['style','greet','read → summary','已返回 12 字节'])assert.ok(panel.includes(value),panel)
+ }
  await detail.click()
  await node.focus();await node.press('Enter')
  await detail.waitFor()

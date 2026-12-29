@@ -44,10 +44,13 @@ let seq=0
 const pending=new Map<number,{resolve:(x:any)=>void,reject:(e:Error)=>void}>()
 function post(method:string,params:any) {
  const id=++seq
+ // DSH may run two 16-second reviews before returning the approval result.
+ const review=host==='DSH'&&method==='tools/call'&&params.name==='taskflow_panel'&&
+   ['propose','revise','recover'].includes(params.arguments.op)
  return new Promise<any>((resolve,reject)=>{
    pending.set(id,{resolve,reject})
    parent.postMessage({jsonrpc:'2.0',id,method,params},'*')
-   setTimeout(()=>{if(pending.delete(id))reject(Error('宿主响应超时，请刷新核实执行结果'))},30000)
+   setTimeout(()=>{if(pending.delete(id))reject(Error('宿主响应超时，请刷新核实执行结果'))},review?65000:30000)
  })
 }
 export async function init(){
@@ -57,7 +60,7 @@ export async function init(){
    const q=pending.get(data.id)
    if(q){pending.delete(data.id);if(data.error)q.reject(Error(data.error.message));else q.resolve(data.result)}
  })
- const opened=await post('ui/initialize',{appInfo:{name:'Taskflow',version:'1.1.6'},appCapabilities:{},protocolVersion:'2026-01-26'})
+ const opened=await post('ui/initialize',{appInfo:{name:'Taskflow',version:'1.2.0'},appCapabilities:{},protocolVersion:'2026-01-26'})
  hostContext(opened?.hostContext)
  parent.postMessage({jsonrpc:'2.0',method:'ui/notifications/initialized',params:{}},'*')
 }

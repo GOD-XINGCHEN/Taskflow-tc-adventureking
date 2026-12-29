@@ -1,0 +1,23 @@
+{
+  "name": "taskflow",
+  "version": "@VERSION@",
+  "description": "Manage local workspace tasks with Taskflow.",
+  "license": "MIT",
+  "contextFileName": "GEMINI.md",
+  "mcpServers": {
+    "taskflow": {
+      "command": "@PYTHON@",
+      "args": [
+        "-I",
+        "-B",
+        "-X",
+        "utf8",
+        "${extensionPath}/src/server.py",
+        "--harness",
+        "gemini",
+        "--root",
+        "@WORKSPACE@"
+      ]
+    }
+  }
+}

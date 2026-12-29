@@ -6,6 +6,8 @@ def check():
     module=importlib.util.module_from_spec(spec)
     module.INPUT=json.loads(sys.stdin.buffer.read())
     with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+        # unittest locates module fixtures via the test class's __module__.
+        sys.modules[spec.name]=module
         spec.loader.exec_module(module)
         tests=unittest.defaultTestLoader.loadTestsFromModule(module)
         def flatten(suite):
@@ -15,10 +17,10 @@ def check():
         selected=list(flatten(tests))
         if len(selected)!=1:return 'missing_test'
         result=unittest.TestResult()
-        selected[0].run(result)
-        if not result.testsRun:return 'zero_tests'
+        unittest.TestSuite(selected).run(result)
         if result.skipped or result.expectedFailures:return 'skipped'
         if result.errors:return 'unexecutable'
+        if result.testsRun!=1:return 'zero_tests'
         if result.failures or not result.wasSuccessful():return 'failed'
         return 'passed'
 if __name__=='__main__':
