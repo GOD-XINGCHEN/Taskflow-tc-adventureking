@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import stat
 import sys
@@ -173,6 +174,27 @@ class PluginScanTests(unittest.TestCase):
 
         with patch.object(Path, "lstat", fake_lstat):
             self.assertEqual(inspect_package(self.root)["servers"], {})
+
+    def test_redirected_skill_directory(self):
+        from skill_source import read_skill
+        outside = self.base / "external"
+        outside.mkdir()
+        (outside / "SKILL.md").write_text("Do not read")
+        (outside / "tool").write_bytes(b"")
+        link = self.root / "skills/linked"
+        link.parent.mkdir()
+        if os.name == "nt":
+            from _winapi import CreateJunction
+            CreateJunction(str(outside), str(link))
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        self.write(".mcp.json", {"mcpServers": {"link": {"command": "./skills/linked/tool"}}})
+        result = inspect_package(self.root)
+        self.assertEqual(result["skills"], {})
+        self.assertEqual(result["servers"], {})
+        self.assertEqual(result["unsupported"], ["link"])
+        with self.assertRaisesRegex(ValueError, "skill_link"):
+            read_skill(link / "SKILL.md")
 
     def test_symlinks_do_not_escape_package(self):
         outside = self.base / "outside"

@@ -48,7 +48,9 @@ class _ProcBsdInfo(ctypes.Structure):
     _fields_ = [
         ('pbi_flags', ctypes.c_uint32),
         ('pbi_status', ctypes.c_uint32),
-        ('_xstatus_through_rfu_1', ctypes.c_uint32 * 10),
+        ('pbi_xstatus', ctypes.c_uint32),
+        ('pbi_pid', ctypes.c_uint32),
+        ('_ppid_through_rfu_1', ctypes.c_uint32 * 8),
         ('pbi_comm', ctypes.c_char * 16),
         ('pbi_name', ctypes.c_char * 32),
         ('_nfiles_through_nice', ctypes.c_uint32 * 6),
@@ -73,12 +75,13 @@ def _macos_birth(pid):
         raise OSError(error, f'proc_pidinfo({pid}) failed ({os.strerror(error)})')
     if count != size:
         raise OSError(errno.EIO, f'Incomplete proc_pidinfo result for PID {pid}')
+    if info.pbi_pid != pid:
+        raise OSError(errno.EIO, f'Mismatched proc_pidinfo result for PID {pid}')
     if info.pbi_status == 5:  # SZOMB
         return None
-    start = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
-    if not start or info.pbi_start_tvusec >= 1_000_000:
+    if not 0 < info.pbi_start_tvsec < 1 << 63 or info.pbi_start_tvusec >= 1_000_000:
         raise OSError(errno.EIO, f'Invalid start time for PID {pid}')
-    return start
+    return info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
 
 
 def birth(pid):
@@ -96,12 +99,14 @@ def birth(pid):
     h=dll.OpenProcess(0x101000,False,pid)
     if not h:
         error=ctypes.get_last_error()
-        # A recycled PID may now belong to a privileged process.
-        if pid!=os.getpid() and error in (5,87):return None
+        # ERROR_ACCESS_DENIED does not prove that the process exited.
+        if pid!=os.getpid() and error==87:return None
         raise ctypes.WinError(error)
     handle=w.HANDLE(h)
     try:
-        if dll.WaitForSingleObject(handle,0)==0:return None
+        status=dll.WaitForSingleObject(handle,0)
+        if status==0:return None
+        if status!=258:raise ctypes.WinError(ctypes.get_last_error())  # expected WAIT_TIMEOUT
         stamps=[ctypes.c_ulonglong() for _ in range(4)]
         if not dll.GetProcessTimes(handle,*map(ctypes.byref,stamps)):raise ctypes.WinError(ctypes.get_last_error())
         return stamps[0].value
@@ -124,6 +129,19 @@ def cleanup_attempt_dirs(store,run_id,ticket):
         target=base/name
         if target.exists():sandbox.cleanup_sandbox(target)
 
+def may_be_alive(attempt, role):
+    """Retain an attempt until absence or PID reuse is positively observed."""
+    pid = attempt.get(role + 'Pid')
+    if not pid:
+        return role == 'host'  # Not all tasks spawn a worker process.
+    try:
+        current = birth(pid)
+    except OSError:
+        return True
+    recorded = attempt.get(role + 'Birth')
+    return current is not None and (recorded is None or current == recorded)
+
+
 def sweep_orphans(store,db):
     # Remove leftover attempt credential/sandbox dirs from hard-crashed runs.
     root=Path(store)
@@ -134,9 +152,8 @@ def sweep_orphans(store,db):
             s=json.loads(body)
         except Exception:continue
         for a in [*s.get('active',{}).values(),*s.get('draining',{}).values()]:
-            host_alive=a.get('hostPid') and birth(a['hostPid'])==a.get('hostBirth')
-            worker_alive=a.get('workerPid') and a.get('workerBirth') and birth(a['workerPid'])==a.get('workerBirth')
-            if host_alive or worker_alive:live.add((run_id,a['id']))
+            if may_be_alive(a, 'host') or may_be_alive(a, 'worker'):
+                live.add((run_id,a['id']))
     for item in root.glob('*/*/codex-home'):
         attempt_dir=item.parent
         key=(attempt_dir.parent.name,attempt_dir.name)
@@ -148,8 +165,7 @@ def reap(s,store=None):
     # a child may survive it and must exit before its slot can be reused.
     retired=s.get('draining',{})
     for ticket,a in list(retired.items()):
-        if birth(a['hostPid'])==a['hostBirth']:continue
-        if a.get('workerBirth') and birth(a['workerPid'])==a['workerBirth']:continue
+        if may_be_alive(a, 'host') or may_be_alive(a, 'worker'):continue
         del retired[ticket]
         if store is not None:cleanup_attempt_dirs(store,s['id'],ticket)
         row=next(x for x in s['attempts'] if x['id']==ticket)

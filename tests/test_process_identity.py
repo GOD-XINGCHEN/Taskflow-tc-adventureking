@@ -49,6 +49,12 @@ sys.stdin.read()
             self.assertIsNone(leases.birth(42))
             api.GetProcessTimes.assert_not_called()
             api.CloseHandle.assert_called_once()
+            api.WaitForSingleObject.return_value = -1
+            with patch.object(ctypes, 'get_last_error', return_value=6):
+                with self.assertRaises(OSError):
+                    leases.birth(42)
+            api.GetProcessTimes.assert_not_called()
+            self.assertEqual(api.CloseHandle.call_count, 2)
             api.OpenProcess.return_value = 0
             with patch.object(ctypes, 'get_last_error', return_value=6):
                 with self.assertRaises(OSError):
@@ -119,13 +125,13 @@ class MacOSBirthTests(unittest.TestCase):
         self.load = self.enterContext(patch.object(ctypes, 'CDLL'))
         self.pidinfo = self.load.return_value.proc_pidinfo
 
-    def reply(self, status=2, sec=4_500_000_001, usec=123_456, count=136):
+    def reply(self, status=2, sec=4_500_000_001, usec=123_456, count=136, reported_pid=None):
         def write_info(pid, flavor, arg, buf, size):
             self.assertEqual((pid, flavor, arg, size), (42, 3, 0, 136))
             # Use the native ABI offsets independently of the ctypes definition.
             data = bytearray(size)
             struct.pack_into('=I', data, 4, status)
-            struct.pack_into('=I', data, 12, pid)
+            struct.pack_into('=I', data, 12, pid if reported_pid is None else reported_pid)
             struct.pack_into('=QQ', data, 120, sec, usec)
             ctypes.memmove(buf, bytes(data), size)
             return count
@@ -163,6 +169,9 @@ class MacOSBirthTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             leases.birth(42)
         self.reply(count=135)
+        with self.assertRaises(OSError):
+            leases.birth(42)
+        self.reply(reported_pid=99, status=5)
         with self.assertRaises(OSError):
             leases.birth(42)
 

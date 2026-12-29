@@ -30,6 +30,8 @@ python3 -I -B tools/build_codex.py "$HOME/taskflow-market"
 
 Windows 使用 Job Object。Linux 和 macOS 使用独立进程组与监控管道，取消或宿主异常退出时清理同组子进程。主动脱离进程组的程序不受该机制约束。可信本地脚本工具应由管理员在项目外部署。需要 Windows Sandbox 的 app-server 工具授权仅支持 Windows，不会回退到无沙箱执行。
 
+进程访问被拒绝、启动时间不可读或 PID 身份无法核实时，TaskFlow 会保留节点目录和待退出状态，待进程退出或确认 PID 已被复用后再清理。Windows 读取技能时会拒绝重解析点，包括目录联接。若技能路径被拒绝，请选择普通目录中的原始文件。
+
 ## 复核
 
 在源码根目录执行以下离线测试。平台专属用例会在其他系统跳过。模型协议和失败重试测试使用模拟服务。桌面 UI 测试还需要本机已存在的 Playwright Core 和浏览器。

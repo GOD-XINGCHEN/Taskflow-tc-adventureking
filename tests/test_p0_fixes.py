@@ -145,7 +145,11 @@ class Recovery(unittest.TestCase):
             with self.subTest(error=error), patch.object(leases.ctypes,'WinDLL') as dll, \
                     patch.object(leases.ctypes,'get_last_error',return_value=error):
                 dll.return_value.OpenProcess.return_value=None
-                self.assertIsNone(real_birth(4))
+                if error == 5:
+                    with self.assertRaises(PermissionError):
+                        real_birth(4)
+                else:
+                    self.assertIsNone(real_birth(4))
                 dll.return_value.OpenProcess.assert_called_once_with(0x101000,False,4)
 
     def test_recycled_pid_pump(self):

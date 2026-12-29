@@ -17,7 +17,8 @@ def _inspect(path: Path) -> os.stat_result:
     # .codex is a normal location for installed skills and plugins.
     need(path.name.casefold() == '.codex' or not _sensitive(path.name), 'skill_sensitive')
     info = path.lstat()
-    need(not stat.S_ISLNK(info.st_mode) and not path.is_junction(), 'skill_link')
+    reparse = getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    need(not reparse and not stat.S_ISLNK(info.st_mode) and not path.is_junction(), 'skill_link')
     return info
 
 
