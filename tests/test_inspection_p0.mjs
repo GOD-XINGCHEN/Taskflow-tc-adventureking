@@ -80,7 +80,9 @@ for(const ownTrusted of [true,false]){
  assert.deepEqual(JSON.parse(run('JSON.stringify(messages)')),[{nonce:'id',button:'Go',before:'before',after:'after'}])
  run("watched=new Element();watched.value='svg';click(new Event(btn));timer()")
  assert.equal(run('messages[1].before'),'svg')
+ run("watched.value='0';click(new Event(btn));const previous=timer;watched.value='1';click(new Event(btn));watched.value='2';previous();timer()")
+ assert.deepEqual(JSON.parse(run('JSON.stringify(messages.slice(2).map(m=>[m.before,m.after]))')),[['0','1'],['1','2']])
  run('click(new Event(btn));hidden=true;timer()')
- assert.equal(run('messages.length'),2)
+ assert.equal(run('messages.length'),4)
 }
 console.log('Inspection P0 passed')

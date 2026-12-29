@@ -54,6 +54,22 @@ try {
       ],usage:[{attempt:'p',key:'p',role:'node',input:100,output:20,credits:1}]}
     const report='# 验收报告\n\n两个分支已完成 **独立验证**。\n\n| 任务 | 结果 |\n|---|---|\n| 格式校验 | 通过 |\n| 输入验证 | 通过 |\n\n## 结论\n\n- [x] 全部检查通过\n\n<script>alert(1)</script>'
     Object.assign(state,{phase:'delivered',report,reviewNode:{id:'final_review',title:'最终审核',task:'验证报告',needs:['cli','api'],kind:'verify',systemReview:true,status:'done',end:start+12},running:[],progress:[2,2],checks:[{test:'集成检查',ok:true}],events:[{at:start,event:'integration',v:1}],done:{cli:{v:1,value:{summary:'完成'},files:{'note.md':'# 中间产物\n\n**已验证**','a.py':'print(1)'}},api:{v:1,files:{},value:{summary:'结果'}}}})
+    state.done.cli.files['nullable.json']=JSON.stringify({status:null,more:[null,'done']})
+    state.done.cli.files['big.json']='{"id":9007199254740993}'
+    state.done.cli.files['safe.json']=JSON.stringify({price:12.5,note:'"9007199254740993" and 1e20'})
+    const rawFiles={
+      'example.txt':'[{"enabled":false}]',
+      'formatted.txt':'  {\n\t"note": "a  b",\n\t"value": null\n}\n',
+      'data.py':'{"enabled":false}',
+      'price.json':'{"price":123456789.123456789}',
+      'amounts.JSON':'[\n  {"amount":-12345678.12345678}\n]',
+      'exponent.json':'{"sum":1.23e+40}',
+    }
+    Object.assign(state.done.cli.files,rawFiles)
+    state.done.cli.files['表  一.txt']='two spaces'
+    state.meter.missing=['c']
+    state.meter.reported.credits=.0004
+    state.usage.push({attempt:'c',role:'node',input:80,output:10,credits:.0004})
     state.plan.nodes=nodes.slice(0,2)
     state.plan.nodes[0].title='格式校验'
     state.plan.nodes[1].title='输入验证'
@@ -66,6 +82,7 @@ try {
       let App,notify,selected=theme
       const old=document.querySelector('iframe'),f=document.createElement('iframe')
       f.setAttribute('sandbox','allow-scripts');old.replaceWith(f)
+      window.addEventRow=()=>state.events.push({at:Date.now()/1000,event:'delivery',v:1})
       const replies={history:[{id:state.id,v:1,phase:state.phase,name:state.plan.name}],status:state,view_load:{sequence:0,position:null},view_save:{sequence:1},dsh_models:[]}
       window.fetch=async(_,opt)=>{
         const {query}=JSON.parse(opt.body)
@@ -93,6 +110,10 @@ try {
     await page.emulateMedia({colorScheme:theme==='light'?'dark':'light'})
     await mount();await check(theme,'跟随宿主')
     await frame.locator('[data-node="final_review"]').waitFor()
+    await frame.locator('.live-line').getByText('5 次执行尝试',{exact:true}).waitFor()
+    await frame.locator('.budget-total').click()
+    await frame.locator('[data-role="aggregate"]').getByText('0.0004',{exact:true}).waitFor()
+    await frame.locator('.usage-dialog[open]').getByRole('button',{name:'关闭'}).click()
     await frame.locator('path[data-to="final_review"][d]').first().waitFor({state:'attached'})
     assert.equal(await frame.locator('path[data-to="final_review"][d]').count(),2)
     if(process.env.TF_SHOTS)await page.screenshot({path:'work/graph-'+theme+'.png'})
@@ -100,10 +121,30 @@ try {
     await frame.locator('.md-reader strong').waitFor()
     await frame.locator('select[aria-label="选择文件"]').selectOption('a.py')
     await frame.locator('.tf-code').waitFor()
+    await frame.locator('select[aria-label="选择文件"]').selectOption('nullable.json')
+    await frame.locator('.tf-facts').getByText('status',{exact:true}).waitFor()
+    assert.equal(await frame.locator('.tf-facts').getByText('null',{exact:true}).count(),2)
+    await frame.locator('select[aria-label="选择文件"]').selectOption('big.json')
+    await frame.locator('.tf-code').filter({hasText:'9007199254740993'}).waitFor()
+    for(const [name,text] of Object.entries(rawFiles)){
+      await frame.locator('select[aria-label="选择文件"]').selectOption(name)
+      assert.equal(await frame.locator('pre.tf-code code').textContent(),text,name)
+    }
+    await frame.locator('select[aria-label="选择文件"]').selectOption('safe.json')
+    await frame.locator('.tf-facts').getByText('12.5',{exact:true}).waitFor()
+    await frame.locator('.tf-facts').getByText('"9007199254740993" and 1e20',{exact:true}).waitFor()
+    await frame.locator('select[aria-label="选择文件"]').selectOption('表  一.txt')
+    await frame.locator('.tf-code').filter({hasText:'two spaces'}).waitFor()
     for(const name of ['用量','验收','记录','事件']){
       await frame.locator('select[aria-label="更多节点信息"]').selectOption(name)
+      if(name==='用量')assert.deepEqual(await frame.locator('.tf-stats b').allTextContents(),['—','—','—'])
       assert.equal(await frame.locator('aside pre').count(),0)
     }
+    const items=frame.locator('.tf-timeline > details')
+    await items.first().locator(':scope > summary').click()
+    await page.evaluate(()=>window.addEventRow())
+    await items.nth(1).waitFor()
+    assert.deepEqual(await items.evaluateAll(xs=>xs.map(x=>x.open)),[false,true])
     await frame.getByText('返回拓扑',{exact:true}).click()
     await frame.locator('[data-node="final_review"]').click()
     await frame.locator('.md-reader table').waitFor()

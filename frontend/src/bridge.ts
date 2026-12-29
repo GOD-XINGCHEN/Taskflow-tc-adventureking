@@ -44,10 +44,13 @@ let seq=0
 const pending=new Map<number,{resolve:(x:any)=>void,reject:(e:Error)=>void}>()
 function post(method:string,params:any) {
  const id=++seq
+ // DSH may run two 16-second reviews before returning the approval result.
+ const review=host==='DSH'&&method==='tools/call'&&params.name==='taskflow_panel'&&
+   ['propose','revise','recover'].includes(params.arguments.op)
  return new Promise<any>((resolve,reject)=>{
    pending.set(id,{resolve,reject})
    parent.postMessage({jsonrpc:'2.0',id,method,params},'*')
-   setTimeout(()=>{if(pending.delete(id))reject(Error('宿主响应超时，请刷新核实执行结果'))},30000)
+   setTimeout(()=>{if(pending.delete(id))reject(Error('宿主响应超时，请刷新核实执行结果'))},review?65000:30000)
  })
 }
 export async function init(){

@@ -94,6 +94,7 @@ function WorkerSummary({n,t,now}:{n:Task,t:Row,now:number}) {
   </section>
 }
 
+type CaptureRef={current:((pendingOnly?:boolean)=>void)|null}
 const ui = createContext({
   now: 0,
   run: null as Run | null,
@@ -104,6 +105,7 @@ const ui = createContext({
   final: '',
   edit: false,
   view: null as View | null,
+  capture: null as CaptureRef | null,
   persist: (change: any) => {},
 })
 function Card({ node }: WorkflowNodeProps) {
@@ -290,17 +292,18 @@ function Canvas({ vertical, split }: { vertical: boolean; split: boolean }) {
   return <Diagram {...layout} vertical={vertical} split={split}/>
 }
 function Diagram({vertical,split,geometry,other,all,reset}:BoardLayout & {vertical:boolean,split:boolean}){
-  const { ns, view, persist } = useContext(ui)
+  const { ns, view, persist, capture: activeCapture } = useContext(ui)
   const [expanded,setExpanded]=useState(false)
   const hidden=all.length-geometry.links.length
   const root = useRef<HTMLDivElement>(null),
     ctx = useRef<FreeLayoutPluginContext | null>(null)
   // The inspector resizes the wide canvas. Save the user's transform only
   // on entry, never on polling or while moving between team members.
-  const saved = useRef<{ scrollX: number; scrollY: number; zoom: number } | null>(null)
+  const saved = useRef<{ scrollX: number; scrollY: number; zoom: number } | null>(
+    split && !reset && view && view.canvas?.vertical===vertical ? {scrollX:view.x,scrollY:view.y,zoom:view.z} : null)
   React.useLayoutEffect(() => {
     const config = ctx.current?.playground.config
-    if (split && config) saved.current = { ...config.scrollData, zoom: config.zoom }
+    if (split && config && !saved.current) saved.current = { ...config.scrollData, zoom: config.zoom }
   }, [split])
   const [previous,setPrevious]=useState<Map<string,{x:number,y:number}>|null>(null)
   function autoPositions(){return new Map(geometry.positions)}
@@ -368,9 +371,10 @@ function Diagram({vertical,split,geometry,other,all,reset}:BoardLayout & {vertic
       },
     }
   }, [])
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     const board = root.current!
     let timer = 0
+    let inputSize:{width:number,height:number}|undefined
     const capture = () => {
       const c = ctx.current
       if (!c) return
@@ -379,13 +383,24 @@ function Diagram({vertical,split,geometry,other,all,reset}:BoardLayout & {vertic
         const p = n.meta!.position!
         return [n.id,[p.x,p.y]]
       }))
-      if (!board.clientWidth || !board.clientHeight || board.closest('.node-overlay')) return
+      const {width,height}=inputSize??{width:board.clientWidth,height:board.clientHeight}
+      if (!width || !height || board.closest('.node-overlay')) return
+      // The writer keeps the full camera across session switches. Drags in
+      // the inspector still change the shared node positions.
+      if(saved.current){persist({xy});return}
       persist({
         x:config.scrollData.scrollX,y:config.scrollData.scrollY,z:Math.min(2, Math.max(0.1, config.zoom)),xy,
-        canvas:{vertical,width:board.clientWidth,height:board.clientHeight},
+        canvas:{vertical,width,height},
       })
     }
-    const later=()=>{clearTimeout(timer);timer=window.setTimeout(capture,65)}
+    if(activeCapture)activeCapture.current=pendingOnly=>{if(!pendingOnly||timer)capture()}
+    const later=()=>{
+      // During unmount the incoming session view can already be sharing the grid.
+      // Remember the size that the user's transform was actually made against.
+      inputSize={width:board.clientWidth,height:board.clientHeight}
+      clearTimeout(timer)
+      timer=window.setTimeout(()=>{timer=0;inputSize=undefined;capture()},65)
+    }
     const events=['wheel','pointerup','pointercancel','click','keydown']
     events.forEach(k=>board.addEventListener(k,later,true))
     // Capture before FlowGram handles the release. A drag that returns to its
@@ -475,6 +490,9 @@ function Diagram({vertical,split,geometry,other,all,reset}:BoardLayout & {vertic
       window.removeEventListener('pagehide',capture)
       clearTimeout(timer)
       clearTimeout(firstCapture)
+      // Read a pending transform while the canvas is still mounted and measurable.
+      if(timer)capture()
+      if(activeCapture)activeCapture.current=null
       ctx.current=null
       board.removeEventListener('wheel', wheel, true)
       board.removeEventListener('keydown', keys, true)
@@ -488,7 +506,9 @@ function Diagram({vertical,split,geometry,other,all,reset}:BoardLayout & {vertic
       const c = ctx.current
       if (!c || !root.current?.clientWidth) return
       if (saved.current && !root.current.closest('main.inspect')) {
+        const {scrollX:x,scrollY:y,zoom:z}=saved.current
         void c.playground.config.scroll(saved.current, false)
+        persist({x,y,z,canvas:{vertical,width:root.current.clientWidth,height:root.current.clientHeight}})
         saved.current = null
       } else if (!root.current.closest('.node-overlay')) c.document.fitView(false)
     })
@@ -528,6 +548,7 @@ function Diagram({vertical,split,geometry,other,all,reset}:BoardLayout & {vertic
   )
 }
 function Editor({
+  disabled,
   p,
   hasTargetCredits,
   k,
@@ -535,6 +556,7 @@ function Editor({
   select,
   notify,
 }: {
+  disabled: boolean
   p: Plan
   hasTargetCredits: boolean
   k: string
@@ -567,10 +589,12 @@ function Editor({
     change({ ...p, nodes })
   }
   function remove() {
-    const nodes = p.nodes
+    const nodes: Task[] = p.nodes
       .filter((t) => t.id !== k)
       .map((t) => ({ ...t, needs: (t.needs||[]).filter((d) => d !== k) }))
-    change({ ...p, nodes })
+    // Deleting a worker can retire a grant, but must never grant model access.
+    const revoke = n.provider && p.authorizeModels && !nodes.some(t=>t.provider)
+    change({ ...p, nodes, ...(revoke ? {authorizeModels:false} : {}) })
     select(nodes[0].id)
   }
   return (
@@ -578,7 +602,7 @@ function Editor({
       <label>
         流程名称
         <input
-          data-field="name"
+          disabled={disabled} data-field="name"
           maxLength={80}
           value={p.name ?? ''}
           onChange={(e) => change({ ...p, name: e.target.value })}
@@ -587,7 +611,7 @@ function Editor({
       <label>
         任务标题 · {k}
         <input
-          data-field="title"
+          disabled={disabled} data-field="title"
           maxLength={48}
           value={n.title ?? ''}
           onChange={(e) => patch({ title: e.target.value })}
@@ -596,7 +620,7 @@ function Editor({
       <label>
         任务说明
         <textarea
-          data-field="task"
+          disabled={disabled} data-field="task"
           rows={4}
           maxLength={5000}
           value={n.task ?? ''}
@@ -614,7 +638,7 @@ function Editor({
           <label key={t.id} className="checkbox">
             <input
               type="checkbox"
-              data-dep={t.id}
+              disabled={disabled} data-dep={t.id}
               checked={(n.needs||[]).includes(t.id)}
               onChange={(e) =>
                 patch({
@@ -628,7 +652,7 @@ function Editor({
 
       {host==='DSH' && !n.action && !n.workspace && !n.tools?.length && <label>
         执行者与模型
-        <select value={n.provider==='codex'?':codex':n.provider?n.model:':manager'} onChange={e=>chooseWorker(e.target.value)}>
+        <select disabled={disabled} value={n.provider==='codex'?':codex':n.provider?n.model:':manager'} onChange={e=>chooseWorker(e.target.value)}>
           <option value=":manager">当前主会话</option>
           <option value=":codex">Codex Worker · 默认配置</option>
           {n.provider && n.provider!=='codex' && !models.includes(n.model||'') && <option disabled value={n.model}>{n.model} · 当前配置</option>}
@@ -636,16 +660,16 @@ function Editor({
         </select>
         <small>{models.length?'切换会重置推理强度和备选路由。提交后需批准，模型调用可能收费。':'未发现 DSH 模型。请检查登录和供应商配置后新建会话。'}</small>
       </label>}
-      <label>并发上限<input value={p.limit ?? ''} placeholder="4" type="number" min="1" max="4" onChange={e=>{
+      <label>并发上限<input disabled={disabled} value={p.limit ?? ''} placeholder="4" type="number" min="1" max="4" onChange={e=>{
         const limit = e.target.value === '' ? undefined : e.target.valueAsNumber
         if (limit === undefined || (Number.isInteger(limit) && limit >= 1 && limit <= 4)) change({...p, limit})
       }}/></label>
-      <label>预算上限（积分）<input value={p.targetCredits??p.budget??''} type="number" min="0" step="any" placeholder="未指定" onChange={e=>{
+      <label>预算上限（积分）<input disabled={disabled} value={p.targetCredits??p.budget??''} type="number" min="0" step="any" placeholder="未指定" onChange={e=>{
         const budget = e.target.value === '' ? undefined : Number(e.target.value)
         change({...p, budget, targetCredits: hasTargetCredits ? budget : undefined})
       }}/></label>
       <small>新增任务由当前经理会话提交。已有动作和必测原样保留，修改说明不会更换执行动作。</small>
-      <button className="danger" disabled={p.nodes.length===1} onClick={remove}><Trash2/>删除节点</button>
+      <button className="danger" disabled={disabled||p.nodes.length===1} onClick={remove}><Trash2/>删除节点</button>
     </div>
   )
 }
@@ -654,9 +678,10 @@ type Writer=ReturnType<typeof checkpoint>
 type Entry={id:string,v:number,phase:string,name?:string}
 const blank=(id:string):Task=>({id,title:'',task:'',needs:[],who:'manager'})
 function App(){
- const [workspace,setWorkspace]=useState<string|null|undefined>()
- const [rows,list]=useState<Entry[]>([]),[data,display]=useState<{s:State,w:Writer}|null>(null)
- const [error,warn]=useState(''),[ready,setReady]=useState(false),[session,watch]=useState(false)
+ const [snapshot,display]=useState<{workspace?:string|null,rows:Entry[],data:{s:State,w:Writer}|null}|null>(null)
+ const {workspace,rows=[],data}=snapshot||{}
+ const [warning,warn]=useState(''),[readError,reportRead]=useState(''),[session,watch]=useState(false)
+ const error=readError||warning
  const [hostContext,setHostContext]=useState<HostContext>({})
  const [appearance,setAppearance]=useState<'auto'|'light'|'dark'>(()=>{
    const value=document.querySelector<HTMLMetaElement>('meta[name=taskflow-appearance]')?.content
@@ -676,69 +701,127 @@ function App(){
    media.addEventListener('change',sync)
    return ()=>media.removeEventListener('change',sync)
  },[appearance,hostContext.theme])
- const ref=useRef(data),selected=useRef(''),serial=useRef(0),reading=useRef(false)
+ const ref=useRef(snapshot),selected=useRef(''),serial=useRef(0),reading=useRef(false)
+ const navigation=useRef(0),opening=useRef('')
+ const capture=useRef<CaptureRef['current']>(null),retryView=useRef<Writer|null>(null)
+ const [graphRequest,openRun]=useState(0)
+ const [unavailable,setUnavailable]=useState(false)
+ const [stale,setStale]=useState<{status?:State}|null>(null)
  const [fresh,create]=useState(false),[loading,load]=useState(false)
- async function refresh(id?:string,reset=false){
+ function leaveDraft(){
+   navigation.current++;opening.current='';create(false)
+ }
+ async function refresh(id?:string,selecting=false){
    if(id===undefined&&reading.current)return
-   if(id!==undefined){selected.current=id;load(true)}
+   if(id!==undefined)load(true)
    const token=++serial.current;reading.current=true
    try{
      const history=await call('history',host==='Codex'?{includeWorkspace:true}:{})
      if(token!==serial.current)return
      const entries:Entry[]=Array.isArray(history)?history:history.entries
-     if(!Array.isArray(history)){
-       setWorkspace(history.root)
-       if(selected.current&&!entries.some(e=>e.id===selected.current))selected.current=''
+     const directory=Array.isArray(history)?undefined:history.root
+     const previous=ref.current?.data
+     const switched=directory!==ref.current?.workspace
+     // Keep the last complete snapshot on a partial read, but retire its draft immediately.
+     if(switched&&ref.current){
+       leaveDraft();warn('');setUnavailable(true)
      }
-     const key=selected.current||entries[0]?.id
+     // Keep the editor mounted, but retire old commands before a later read can fail.
+     const listed=previous&&entries.find(e=>e.id===previous.s.id)
+     if(!switched&&previous&&listed&&(listed.v!==previous.s.v||listed.phase!==previous.s.phase))setStale(old=>old??{})
+     // An explicit selection takes priority until it succeeds or fails.
+     const pending=selecting?'':opening.current
+     let choice=switched?'':pending||(id??selected.current)
+     if(!Array.isArray(history)&&!entries.some(e=>e.id===choice))choice=''
+     const key=choice||entries[0]?.id
      const s:State|undefined=key?await call('status',{id:key}):undefined
      if(token!==serial.current)return
      let next=null
      if(s){
        // Valid graph IDs include constructor and toString. Only stored entries count.
        for(const k of ['done','refresh','awaiting'])s[k]=Object.assign(Object.create(null),s[k])
-       let w=ref.current?.w
-       if(reset||!w||ref.current?.s.id!==s.id||ref.current?.s.v!==s.v){
+       if(!switched&&previous&&previous.s.id===s.id&&
+          (previous.s.v!==s.v||previous.s.revision!==s.revision||previous.s.phase!==s.phase))setStale({status:s})
+       let w=previous?.w
+       if(switched||!w||retryView.current===w||previous?.s.id!==s.id||previous?.s.v!==s.v){
          const state=await call('view_load',{id:s.id,v:s.v})
          if(token!==serial.current)return
          w=checkpoint(s,state,msg=>{
-           if(ref.current?.w!==w)return
+           if(!w||ref.current?.data?.w!==w)return
+           // Never supersede a selection in flight. If it fails, the next
+           // read of this graph will replace its disabled writer.
+           if(['view_changed','stale'].includes(msg)){
+             retryView.current=w
+             if(reading.current)return
+             void refresh()
+           }
            warn('未保存布局 · '+msg)
-           if(['view_changed','stale'].includes(msg))void refresh(s.id,true)
          })
        }
        next={s,w}
      }
-     if(ref.current?.w!==next?.w)void ref.current?.w.flush()
-     ref.current=next;display(next);list(entries);setReady(true)
-   }catch(e:any){if(token===serial.current){warn(e.message);if(id!==undefined)selected.current=ref.current?.s.id||''}}
+     if(pending&&pending!==opening.current)return
+     if(!switched&&previous&&previous.w!==next?.w){
+       if(previous.s.id!==s?.id)capture.current?.(true)
+       void previous.w.flush()
+     }
+     if(previous?.w!==next?.w)retryView.current=null
+     selected.current=s?.id||''
+     ref.current={workspace:directory,rows:entries,data:next}
+     display(ref.current)
+     setUnavailable(false);setStale(null);reportRead('')
+     if(s&&((pending&&s.id===pending)||(selecting&&fresh&&s.id===id)))leaveDraft()
+   }catch(e:any){if(token===serial.current)reportRead(e.message)}
    finally{if(token===serial.current){reading.current=false;load(false)}}
  }
+ const [connected,setConnected]=useState(false),connecting=useRef(false)
+ async function connect(){
+   if(connecting.current)return
+   warn('');reportRead('')
+   if(connected)return refresh(selected.current)
+   connecting.current=true
+   try{await init();setConnected(true)}
+   catch(e:any){warn(e.message)}
+   finally{connecting.current=false}
+ }
  useEffect(()=>{
-   let timer=0
+   if(!connected)return
+   void refresh()
+   const timer=window.setInterval(()=>void refresh(),2400)
+   return ()=>clearInterval(timer)
+ },[connected])
+ useEffect(()=>{
    const unwatch=watchHostContext(setHostContext)
-   init().then(()=>{void refresh();timer=window.setInterval(()=>void refresh(),2400)}).catch(e=>warn(e.message))
-   const flush=()=>queueMicrotask(()=>void ref.current?.w.flush())
+   void connect()
+   const flush=()=>queueMicrotask(()=>void ref.current?.data?.w.flush())
    addEventListener('pagehide',flush)
-   return ()=>{unwatch();clearInterval(timer);removeEventListener('pagehide',flush)}
+   return ()=>{unwatch();removeEventListener('pagehide',flush)}
  },[])
  const s=data?.s,m=s?.meter.reported
- const active=s?{state:s.phase==='running'?'active':'idle',model:hostContext.sessionModel?'主会话最近使用 · '+hostContext.sessionModel:host+' · Taskflow',turns:s.v,tools:s.attempts.length,
+ const active=s?{state:['running','applying'].includes(s.phase)?'active':
+    ['stopped','rejected'].includes(s.phase)?'stopped':['delivered','rolled_back'].includes(s.phase)?'idle':'waiting',
+    model:hostContext.sessionModel?'主会话最近使用 · '+hostContext.sessionModel:host+' · Taskflow',turns:s.v,tools:s.attempts.length,
     tokens:m.input!=null&&m.output!=null?m.input+m.output:undefined,question:String(s.plan.name||s.id),
     events:[...s.events.map(e=>({kind:'tool',body:[e.event,e.node,e.phase,e.error].filter(Boolean).join(' · '),at:new Date(e.at*1000).toISOString()})),
-    ...s.mail.map(e=>({kind:'user',body:e.sender+' → '+e.to+'  '+e.text,at:new Date(e.at*1000).toISOString()}))].sort((a,b)=>a.at.localeCompare(b.at))}:undefined
+    ...s.mail.map(e=>({kind:e.sender==='manager'?'user':'reply',body:e.sender+' → '+e.to+'  '+e.text,at:new Date(e.at*1000).toISOString()}))].sort((a,b)=>a.at.localeCompare(b.at))}:undefined
  const newState:State={id:'',v:0,phase:'draft',plan:{name:'新工作流',nodes:[blank('T1')],limit:2},done:{},refresh:{},attempts:[],running:[],usage:[],events:[],mail:[],decision:{},meter:{reported:{}}}
  const work=fresh?{s:newState,w:null}:data
+ // Ignore late replies from a previous board or workspace.
+ const origin=navigation.current
+ const current=()=>origin===navigation.current&&workspace===ref.current?.workspace&&(!work?.w||work.w===ref.current?.data?.w)
  return <>
  <header><span className="mark"><img src={taskflowIcon} alt="任务拓扑" draggable={false}/></span><b>任务拓扑</b><small>{host}</small>
  <button className="native-pm" aria-pressed={session} onClick={()=>watch(!session)}><MessageCircle size={14}/>当前会话</button>
  <div className="grow"/>
  <button type="button" className="appearance" title={'主题：'+themeLabel[appearance]+'；点击切换'} aria-label={'主题：'+themeLabel[appearance]+'；点击切换'}
    onClick={changeAppearance}><SunMoon size={14}/></button>
- <button title="刷新" onClick={()=>{warn('');void refresh(selected.current)}}><RefreshCw/></button>
- <select aria-label="选择运行或草稿" disabled={loading||workspace===null} value={fresh?'new':s?.id||''} onChange={e=>{
-    const id=e.target.value;watch(false);warn('');create(id==='new')
-    if(id!=='new')void refresh(id)
+ <button title="刷新" disabled={loading} onClick={()=>void connect()}><RefreshCw/></button>
+ <select aria-label="选择运行或草稿" disabled={!snapshot||loading||unavailable||workspace===null} value={fresh?'new':s?.id||''} onChange={e=>{
+    const id=e.target.value;watch(false);warn('');reportRead('')
+    // A failed selection leaves the new proposal mounted, including its acknowledgement.
+    if(!fresh)navigation.current++
+    if(id==='new')create(true)
+    else void refresh(id,true)
  }}>
  {!s&&<option value="">流程与草稿</option>}
  {rows.map(r=><option key={r.id} value={r.id}>{String(r.name||r.id.slice(0,7))} · v{r.v} · {titles[r.phase]||r.phase}</option>)}
@@ -746,21 +829,64 @@ function App(){
  {workspace!==undefined&&<div className="tf-workspace" title={workspace??undefined} dir="ltr">
     {workspace?'工作区 · '+workspace:'未绑定工作区，请在当前会话指定项目目录'}
  </div>}
- {!ready?<div className="loading">{error||'正在连接本机调度器…'}<button onClick={()=>void refresh('')}>重新连接</button></div>:
- session||!work?<SessionView data={active} hasOffer={s?.phase==='approval'} hasRun={!!work} issue={error} openGraph={()=>watch(false)}/>:
+ {!snapshot?<div className="loading">{error||'正在连接本机调度器…'}<button onClick={()=>void connect()}>重新连接</button></div>:
  <>
- {active&&!fresh&&<SessionLine data={active} open={()=>watch(true)}/>}
- <Board nativeUsage={hostContext.nativeUsage} sessionModel={hostContext.sessionModel} key={work.s.id+':'+work.s.v+':'+(work.w?.generation??'draft')} {...work} loading={loading} error={error} warn={warn} refresh={(id?:string)=>{if(id!==undefined)create(false);void refresh(id??selected.current)}} cancel={()=>create(false)}/>
+ {(session||!work)&&<SessionView data={active} hasOffer={s?.phase==='approval'} hasRun={!!work} issue={error} openGraph={()=>{
+   if(fresh&&s){leaveDraft();warn('')}
+   else if(s)openRun(value=>value+1)
+   watch(false)
+ }}/>}
+ {!session&&active&&!fresh&&<SessionLine data={active} open={()=>watch(true)}/>}
+ {work&&<WorkflowBoard hidden={session} capture={capture} graphRequest={graphRequest} nativeUsage={hostContext.nativeUsage} sessionModel={hostContext.sessionModel} key={JSON.stringify([workspace,work.s.id,unavailable])} {...work} stale={fresh?null:stale} loading={loading||unavailable} error={error}
+   persist={v=>{
+     const latest=ref.current
+     if(unavailable||workspace!==latest?.workspace)return
+     if(work.w===latest?.data?.w)work.w?.update(v)
+     else if(work.s.id!==latest?.data?.s.id){
+       // The old canvas can still receive input before React unmounts it.
+       // Flush only to its own run, never to a different workspace or revision.
+       work.w?.update(v)
+       void work.w?.flush()
+     }
+   }}
+   warn={msg=>{if(current()){if(!msg)reportRead('');warn(msg)}}}
+   refresh={id=>{
+     if(!current())return
+     // The interval keeps its first render's closure. Retry the acknowledged ID until it loads.
+     if(fresh){
+       if(id)opening.current=id
+       if(reading.current)return
+     }
+     void refresh(id??selected.current)
+   }}
+   cancel={leaveDraft}/>}
  </>}
  </>
 }
-function Board({s,w,error,warn,refresh,cancel,loading,sessionModel,nativeUsage}:{sessionModel?:string,nativeUsage?:HostContext['nativeUsage'],s:State,w:Writer|null,error:string,warn:(e:string)=>void,refresh:(id?:string)=>void,cancel:()=>void,loading:boolean}){
+type BoardProps={sessionModel?:string,nativeUsage?:HostContext['nativeUsage'],s:State,w:Writer|null,capture:CaptureRef,graphRequest:number,persist:(v:Partial<View>)=>void,error:string,warn:(e:string)=>void,refresh:(id?:string)=>void,cancel:()=>void,loading:boolean,stale:{status?:State}|null,hidden:boolean}
+function WorkflowBoard(props:BoardProps){
+ const {s,w}=props
+ // Keep the editor mounted across polls. Cancel restores the latest version's own view.
+ const [base,setBase]=useState<{generation:number,v:number,revision?:string}|null>(null)
+ const conflict=!!base&&(base.v!==s.v||base.revision!==s.revision)
+ return <Board key={base?.generation??w?.generation??'draft'} {...props} conflict={conflict}
+   editing={on=>setBase(on&&w?{generation:w.generation,v:s.v,revision:s.revision}:null)}/>
+}
+function Board({s,w,capture,graphRequest,persist,error,warn,refresh,cancel,loading,stale,hidden,sessionModel,nativeUsage,conflict,editing}:BoardProps&{conflict:boolean,editing:(on:boolean)=>void}){
  const start=w?.current
  const [selected,pick]=useState(start?.selected||s.plan.nodes[0].id),[detail,inspect]=useState(start?.detail||false)
  const [tab,show]=useState(start?.tab||'任务'),[all,whole]=useState(start?.all||false)
- const [draft,edit]=useState<Plan|null>(!w?s.plan:null),[busy,setBusy]=useState(false)
- const [vert,vertical]=useState(innerWidth<860),[letter,type]=useState(''),[reply,answer]=useState<number>()
- const [dialog,ask]=useState<{op:string,label:string,args:any,phase:string}|null>(null)
+ const [local,edit]=useState<Plan|null>(!w?s.plan:null),[busy,setBusy]=useState(false)
+ // The session's explicit graph link shows the published plan. Keep an
+ // existing edit (and its original revision) available on re-entering edit.
+ const [editRequest,resume]=useState(graphRequest)
+ const draft=w&&editRequest!==graphRequest?null:local
+ const [draftNode,selectDraft]=useState(selected),[submitted,setSubmitted]=useState(false)
+ const [vert,vertical]=useState(innerWidth<860)
+ const [outbox,compose]=useState<{to:string,letter:string,reply?:number}>({to:selected,letter:''})
+ const locked=busy||loading||!!stale||submitted
+ const confirm=useRef<HTMLDialogElement>(null)
+ const [dialog,ask]=useState<{op:string,label:string,args:any,phase:string,v:number,revision?:string,claimNode?:string}|null>(null)
  const [expanded,expand]=useState(start?.expanded||[false,false,false,false])
  const scroll=useRef<HTMLDivElement>(null),back=useRef<HTMLButtonElement>(null),budget=useRef<HTMLDialogElement>(null)
  const running=s.running.length>0
@@ -773,9 +899,20 @@ function Board({s,w,error,warn,refresh,cancel,loading,sessionModel,nativeUsage}:
    return ()=>clearInterval(timer)
  },[running])
  const run=useMemo(()=>present(s,draft||s.plan,!!draft,sessionModel),[s,draft,sessionModel]),p=run.plan,ns=p.nodes,rows=run.tasks,phase=s.phase
- const n=ns.find(x=>x.id===selected)||ns[0],t=rows[n.id],preview=phase==='approval',final=ends(ns).at(-1)?.id||n.id
+ const n=ns.find(x=>x.id===(draft?draftNode:selected))||ns[0],t=rows[n.id],preview=phase==='approval',final=ends(ns).at(-1)?.id||n.id
+ // Retire a removed recipient even behind the local editor. IDs can be reused.
+ // A newer status counts even if its view fails and the next poll skips that version.
+ const published=stale?.status??s
+ React.useLayoutEffect(()=>{
+   if(!w)return
+   const exists=(id:string)=>published.plan.nodes.some(x=>x.id===id)||published.reviewNode?.id===id
+   const fallback=published.plan.nodes[0].id
+   if(!exists(selected))pick(fallback)
+   if(!exists(outbox.to))compose({to:fallback,letter:''})
+ },[published,w,selected,outbox.to])
+ const message:typeof outbox=outbox.to===n.id?outbox:{to:n.id,letter:''}
+ const {letter,reply}=message
  const attempts=s.attempts.filter(a=>a.node===n.id)
- const persist=useMemo(()=> (v:Partial<View>)=>w?.update(v),[w])
  useEffect(()=>{
    const resize=()=>vertical(innerWidth<860)
    addEventListener('resize',resize);return ()=>removeEventListener('resize',resize)
@@ -783,24 +920,32 @@ function Board({s,w,error,warn,refresh,cancel,loading,sessionModel,nativeUsage}:
  React.useLayoutEffect(()=>{
    if(!draft&&scroll.current)scroll.current.scrollTop=w?.current?.scroll||0
    if(detail&&!draft)back.current?.focus({preventScroll:true})
- },[n.id,detail,tab,!!draft])
- function choose(id:string,page='任务',full=false){
-   if(id===s.reviewNode?.id && page==='任务' && !draft)page=s.report?'产物':'验收'
+ },[n.id,detail,tab,!!draft,hidden])
+ React.useLayoutEffect(()=>{
+   if(dialog&&!hidden)confirm.current?.showModal()
+ },[dialog,hidden])
+ if(hidden)return null
+ function choose(id:string,page?:string,full=false){
+   if(draft){selectDraft(id);return}
+   if(!detail)capture.current?.()
+   page??=id===s.reviewNode?.id?(s.report?'产物':'验收'):'任务'
    pick(id);inspect(true);show(page);whole(full)
-   if(id!==selected){type('');answer(undefined)}
-   if(!draft)persist({selected:id,tab:page,detail:true,scroll:0,all:full})
+   if(id!==outbox.to)compose({to:id,letter:''})
+   persist({selected:id,tab:page,detail:true,scroll:0,all:full})
  }
  function close(){
    inspect(false);persist({detail:false})
    requestAnimationFrame(()=>document.querySelector<HTMLButtonElement>('[data-node="'+n.id+'"]')?.focus({preventScroll:true}))
  }
- const open=(op:string,label:string,args:object={})=>ask({op,label,phase,args:{...cmd(s),...args}})
+ const open=(op:string,label:string,args:object={},claimNode?:string)=>ask({op,label,phase,v:s.v,revision:s.revision,claimNode,args:{...cmd(s),...args}})
  async function runOp(op:string,args:any){
-   if(busy||loading)return
+   if(locked)return
    warn('');setBusy(true);ask(null)
    try{
      const result=await call(op,args)
-     if(op==='send'){type('');answer(undefined)}
+     if(op==='send')compose(next=>next===message?{to:message.to,letter:''}:next)
+     if(op==='propose'||op==='revise')setSubmitted(true)
+     if(op==='revise')editing(false)
      // Keep the editor until the server snapshot replaces it. A failed write preserves the draft.
      refresh(result.id||s.id)
    }catch(e:any){warn(e.message);refresh()}finally{setBusy(false)}
@@ -813,14 +958,19 @@ function Board({s,w,error,warn,refresh,cancel,loading,sessionModel,nativeUsage}:
    if(draft!.nodes.some(x=>!x.task?.trim()&&!x.action&&!x.workspace&&!('action' in x)))return warn('请补充手动节点的任务说明')
    open(w?'revise':'propose',w?'确认任务图变更':'提交新提案',{plan:draft})
  }
- const signature=JSON.stringify([!!draft,vert,ns.map(x=>[x.id,x.needs])])
- const msg=error||s.error||s.decision.block||(s.draining?.length?'旧进程退出前仍占用工位':s.decision.overrideEvidence?.accepted===false?'覆盖依据未通过，沿用自主选择':'')
+ const signature=JSON.stringify([draft?null:w?.generation,vert,ns.map(x=>[x.id,x.needs])])
+ const msg=error||(conflict?'流程已更新，本地草稿已保留。请复制修改后取消编辑，再基于最新版本编辑。':'')||(submitted?'提案已提交，正在读取最新状态…':'')||s.error||s.decision.block||(s.draining?.length?'旧进程退出前仍占用工位':s.decision.overrideEvidence?.accepted===false?'覆盖依据未通过，沿用自主选择':'')
  const info=(index:number,title:string,value:any)=><details open={expanded[index]} onToggle={e=>{
    const on=e.currentTarget.open;if(expanded[index]===on)return
    const next=expanded.map((x,i)=>i===index?on:x);expand(next);persist({expanded:next})
  }}><summary>{title}</summary><Facts value={value}/></details>
  const hold=s.held?.includes(n.id)
- return <ui.Provider value={{now,ns,rows,run,pick:(id:string)=>choose(id,!draft&&s.done[id]?'产物':'任务'),selected:n.id,edit:!!draft,final,view:draft?null:w?.current||null,persist:draft?()=>{}:persist}}>
+ const nodeOp=['running','paused','held'].includes(phase)&&!n.systemReview&&!s.done[n.id]?(hold?'release':'hold'):null
+ const claim=phase==='running'&&!s.done[n.id]&&s.refresh[n.id]
+ const changed=dialog&&(!!stale||dialog.phase!==phase||dialog.v!==s.v||dialog.revision!==s.revision||(dialog.op==='revise'&&conflict)||
+   (dialog.claimNode!==undefined&&(dialog.claimNode!==n.id||!claim||JSON.stringify(dialog.args)!==JSON.stringify({...cmd(s),...claim})))||
+   (dialog.op==='hold'||dialog.op==='release')&&(dialog.args.node!==n.id||dialog.op!==nodeOp))
+ return <ui.Provider value={{now,ns,rows,run,pick:(id:string)=>choose(id,!draft&&s.done[id]?'产物':undefined),selected:n.id,edit:!!draft,final,view:draft?null:w?.current||null,capture:draft?null:capture,persist:draft?()=>{}:persist}}>
  <section className="heading"><div><h1>{String(p.name||'未命名流程')}</h1>
  <div className="meta"><span className={'status '+phase}>{draft?'编辑中':titles[phase]||phase}</span>
  {!draft&&<span>{s.progress.join(' / ')} 已通过 · v{s.v}</span>}
@@ -829,22 +979,25 @@ function Board({s,w,error,warn,refresh,cancel,loading,sessionModel,nativeUsage}:
  {!draft&&<button className="budget-total" onClick={()=>budget.current?.showModal()}>{usageSummary(host,nativeUsage,s.meter)}</button>}
  <UsageDialog dialog={budget} source={host} nativeUsage={nativeUsage} sessionModel={sessionModel} meter={s.meter} plan={p} decision={s.decision}/></div>
  <div className="actions">
- {draft?<><button onClick={()=>{if(!w)cancel();else{edit(null);pick(s.plan.nodes[0].id);inspect(false)}}}>取消</button>
- <button disabled={ns.length>=24} onClick={add}><Plus/>添加任务</button>
- <button className="primary" onClick={submit}><Check/>提交提案</button></>:<>
- {preview&&<button className="primary" onClick={()=>open('approve','确认执行')}><Play/>确认执行</button>}
+ {draft?<><button disabled={busy||loading} onClick={()=>{if(!w)cancel();else{editing(false);edit(null);inspect(false);if(!conflict)persist({detail:false})}}}>取消</button>
+ <button disabled={locked||ns.length>=24} onClick={add}><Plus/>添加任务</button>
+ <button className="primary" disabled={locked||conflict} onClick={submit}><Check/>提交提案</button></>:<>
+ {preview&&<button className="primary" disabled={locked} onClick={()=>open('approve','确认执行')}><Play/>确认执行</button>}
  {phase==='review'&&s.report&&<button onClick={()=>choose(final,'产物')}><FileText/>预览报告</button>}
- {phase==='review'&&<button className="primary" onClick={()=>open('merge','合并并交付')}><GitMerge/>合并并交付</button>}
- {phase==='preview'&&<button className="primary" onClick={()=>choose(final,'验收')}><ShieldCheck/>交互核验</button>}
- {['approval','review','repair','conflict'].includes(phase)&&<button onClick={()=>open('reject',preview?'放弃提案':'拒绝交付')}>{preview?'放弃提案':'拒绝交付'}</button>}
- {phase==='running'&&<><button onClick={()=>runOp('pause',cmd(s))}><Pause/>暂停调度</button><button onClick={()=>open('recover','撤销在途任务并恢复')}>恢复</button></>}
- {['paused','blocked','budget'].includes(phase)&&<button onClick={()=>open('resume','继续调度')}><Play/>继续</button>}
- {['running','paused','held','repair','budget','blocked'].includes(phase)&&<button className="danger" onClick={()=>open('stop','停止执行',{confirm:true})}><CircleStop/>停止</button>}
- {phase==='repair'&&<button onClick={()=>open('retry','重试未完成')}><RotateCcw/>重试未完成</button>}
- {phase==='interrupted'&&<button onClick={()=>open('recover','恢复写入')}>恢复写入</button>}
- {['delivered','interrupted'].includes(phase)&&<button onClick={()=>open('rollback','回滚交付')}>回滚</button>}
+ {phase==='review'&&<button className="primary" disabled={locked} onClick={()=>open('merge','合并并交付')}><GitMerge/>合并并交付</button>}
+ {phase==='preview'&&<button className="primary" disabled={locked} onClick={()=>choose(final,'验收')}><ShieldCheck/>交互核验</button>}
+ {['approval','review','repair','conflict'].includes(phase)&&<button disabled={locked} onClick={()=>open('reject',preview?'放弃提案':'拒绝交付')}>{preview?'放弃提案':'拒绝交付'}</button>}
+ {phase==='running'&&<><button disabled={locked} onClick={()=>runOp('pause',cmd(s))}><Pause/>暂停调度</button><button disabled={locked} onClick={()=>open('recover','撤销在途任务并恢复')}>恢复</button></>}
+ {['paused','blocked','budget'].includes(phase)&&<button disabled={locked} onClick={()=>open('resume','继续调度')}><Play/>继续</button>}
+ {['running','paused','held','repair','budget','blocked'].includes(phase)&&<button className="danger" disabled={locked} onClick={()=>open('stop','停止执行',{confirm:true})}><CircleStop/>停止</button>}
+ {phase==='repair'&&<button disabled={locked} onClick={()=>open('retry','重试未完成')}><RotateCcw/>重试未完成</button>}
+ {phase==='interrupted'&&<button disabled={locked} onClick={()=>open('recover','恢复写入')}>恢复写入</button>}
+ {['delivered','interrupted'].includes(phase)&&<button disabled={locked} onClick={()=>open('rollback','回滚交付')}>回滚</button>}
  {phase==='delivered'&&<button className="primary" onClick={()=>choose(final,'产物')}><FileText/>查看报告</button>}
- <button onClick={()=>{edit(structuredClone(s.plan));inspect(true)}}><SquarePen/>编辑流程</button>
+ <button disabled={busy||loading||(submitted&&!local)} onClick={()=>{
+   if(!local){editing(true);selectDraft(n.id);edit(structuredClone(s.plan))}
+   resume(graphRequest)
+ }}><SquarePen/>编辑流程</button>
  </>}
  </div></section>
  {msg&&<div role="status" className="notice">{String(msg)}<button onClick={()=>warn('')}><X/></button></div>}
@@ -860,7 +1013,7 @@ function Board({s,w,error,warn,refresh,cancel,loading,sessionModel,nativeUsage}:
  {!draft&&<div className="node-nav"><button ref={back} title="关闭详情" onClick={close}><ArrowLeft/>返回拓扑</button>
  <span className={'status '+t.status}>{preview?'待确认':progress(n,rows)}</span></div>}
  <div className="head"><NodeAvatar size={48} node={n} run={run}/><div className="node-title"><small title={n.id}>{n.id} · {role(n)}</small><strong title={taskTitle(n)}>{taskTitle(n)}</strong><small>{identity(n,run)}</small></div></div>
- {draft?<Editor p={draft} hasTargetCredits={s.plan.targetCredits != null} k={n.id} change={edit} select={choose} notify={warn}/>:<>
+ {draft?<Editor disabled={locked} p={draft} hasTargetCredits={s.plan.targetCredits != null} k={n.id} change={edit} select={choose} notify={warn}/>:<>
  <div className="tabs">{['任务','交流','产物'].map(x=><button key={x} aria-pressed={tab===x} onClick={()=>choose(n.id,x)}>{x}</button>)}
  <select aria-label="更多节点信息" value={['任务','交流','产物'].includes(tab)?'':tab} onChange={e=>choose(n.id,e.target.value)}>
  <option value="" disabled>更多</option>{['用量','验收','记录','事件'].map(x=><option key={x}>{x}</option>)}</select></div>
@@ -880,31 +1033,40 @@ function Board({s,w,error,warn,refresh,cancel,loading,sessionModel,nativeUsage}:
  <h3 style={{color:'#3979ed'}}>前置任务 → {n.id}</h3>{n.needs.length?n.needs.map(k=><button key={k} className="link" onClick={()=>choose(k)}>{k} · {progress(ns.find(x=>x.id===k)!,rows)}</button>):<small>无前置依赖</small>}
  <h3 style={{color:'#b853d5'}}>{n.id} → 下游任务</h3>{ns.filter(x=>x.needs.includes(n.id)).map(x=><button key={x.id} className="link" onClick={()=>choose(x.id)}>{x.id} · {taskTitle(x)}</button>)}
  {s.awaiting?.[n.id]&&<p>等待经理在当前宿主提交 · {s.awaiting[n.id]}</p>}
- {s.refresh[n.id]&&phase==='running'&&<button onClick={()=>open('recover','重新领取 '+n.id,s.refresh[n.id])}>输入已更新，重新领取</button>}
- {['running','paused','held'].includes(phase)&&!n.systemReview&&!s.done[n.id]&&<button onClick={()=>open(hold?'release':'hold',(hold?'继续 ':'挂起 ')+n.id,{node:n.id,confirm:true})}>{hold?'继续节点':'挂起节点'}</button>}
+ {claim&&<button disabled={locked} onClick={()=>open('recover','重新领取 '+n.id,claim,n.id)}>输入已更新，重新领取</button>}
+ {nodeOp&&<button disabled={locked} onClick={()=>open(nodeOp,(hold?'继续 ':'挂起 ')+n.id,{node:n.id,confirm:true})}>{hold?'继续节点':'挂起节点'}</button>}
  {info(0,'执行定义与权限',n.systemReview?s.reviewNode:s.plan.nodes.find(x=>x.id===n.id))}{info(1,'共享验收要求',s.plan.contract||{})}
  {info(2,'调度方案',s.decision)}{info(3,'版本与核验',{versions:s.versions,checks:s.checks})}
  </>}
  {tab==='交流'&&<>
  <button onClick={()=>choose(n.id,'交流',!all)}>{all?'只看当前节点':'查看流程交流'}</button>
- {s.mail.filter(x=>all||x.to===n.id||x.sender===n.id).map(x=><article key={x.id}><small>#{x.id} · {clock(x.at)} · {x.sender} → {x.to} {x.replyTo?'回复 #'+x.replyTo:''}</small><Reader text={x.text}/><button onClick={()=>answer(x.id)}>引用</button></article>)}
- <h3>发送给 {n.id} {reply?'· 引用 #'+reply:''}</h3><textarea rows={3} maxLength={4096} value={letter} onChange={e=>type(e.target.value)}/>
- <button className="primary" disabled={busy||!letter.trim()} onClick={()=>runOp('send',{...cmd(s),to:n.id,text:letter,...(reply?{replyTo:reply}:{})})}>发送</button>
+ {s.mail.filter(x=>all||x.to===n.id||x.sender===n.id).map(x=><article key={x.id}><small>#{x.id} · {clock(x.at)} · {x.sender} → {x.to} {x.replyTo?'回复 #'+x.replyTo:''}</small><Reader text={x.text}/><button onClick={()=>compose({...message,reply:x.id})}>引用</button></article>)}
+ <h3>发送给 {n.id} {reply?'· 引用 #'+reply:''}</h3><textarea rows={3} maxLength={4096} value={letter} onChange={e=>compose({...message,letter:e.target.value})}/>
+ <button className="primary" disabled={locked||!letter.trim()} onClick={()=>runOp('send',{...cmd(s),to:message.to,text:letter,...(reply?{replyTo:reply}:{})})}>发送</button>
  </>}
  {tab==='产物'&&<Artifacts key={n.id} s={s} n={n} save={saveFile}/>}
- {tab==='验收'&&phase==='preview'&&<Inspection key={s.revision} s={s} refresh={refresh} warn={warn}/>}
+ {tab==='验收'&&phase==='preview'&&!locked&&<Inspection key={s.revision} s={s} refresh={refresh} warn={warn}/>}
  {['用量','验收','记录','事件'].includes(tab)&&<More tab={tab} s={s} attempts={n.systemReview&&s.reviewNode?.end?[s.reviewNode]:attempts} n={n}/>}
  </div></>}</aside></main>
- {dialog&&<div className="shade"><section className="confirm" role="dialog" aria-modal="true"><h2>{dialog.label}</h2>
+ {dialog&&<dialog ref={confirm} className="shade" aria-modal="true" aria-label={dialog.label} onCancel={()=>ask(null)}
+   style={{padding:0,border:0,margin:0,width:'100%',height:'100%',maxWidth:'none',maxHeight:'none',color:'inherit'}}
+   onKeyDown={e=>{
+     if(e.key!=='Tab')return
+     const controls=[...e.currentTarget.querySelectorAll<HTMLElement>('button,summary,a[href],[tabindex]')]
+       .filter(el=>el.tabIndex>=0&&!el.matches(':disabled')&&el.getClientRects().length)
+     if(e.shiftKey)controls.reverse()
+     if(e.target===controls.at(-1)){e.preventDefault();controls[0].focus()}
+   }}>
+ <section className="confirm"><h2>{dialog.label}</h2>
  <p>{String(p.name||s.id)} · v{s.v} · {ns.length} 个任务 · 积分上限 {p.budget??'未指定'}</p>
- {dialog.phase!==phase&&<p className="err">运行已变化，请重新核对。</p>}
+ {changed&&<p className="err">运行已变化，请重新核对。</p>}
  {dialog.op==='revise'?<p>撤销旧版在途执行，保留有效结果。新图需要重新批准。</p>:dialog.op==='propose'?<p>只提交提案，等待批准。</p>:<>
  {p.authorizeModels&&<p className="err">允许模型调用，可能产生实际费用。</p>}
  {p.authorizePlugins&&<p className="err">此计划允许节点读取指定技能或运行本机插件。请核对节点、工具和输入。回滚文件不会撤销插件的外部操作。</p>}
  {p.authorizeWorkspace&&<p>工作区节点将运行已授权的本地工具。</p>}</>}
  {['merge','rollback','recover'].includes(dialog.op)&&<p>请核对目标文件、在途任务与当前版本。</p>}
   {dialog.op==='merge'&&s.report?<><p>将写入项目根目录 output.md。已有同名报告会被替换，可回滚。</p><Reader text={s.report}/></>:<Facts value={dialog.args.plan||s.plan}/>}
- <div className="actions"><button autoFocus onClick={()=>ask(null)}>取消</button><button className="primary" disabled={busy||loading||dialog.phase!==phase} onClick={()=>runOp(dialog.op,dialog.args)}>确认</button></div></section></div>}
+ <div className="actions"><button autoFocus onClick={()=>ask(null)}>取消</button><button className="primary" disabled={locked||!!changed} onClick={()=>runOp(dialog.op,dialog.args)}>确认</button></div></section></dialog>}
  </ui.Provider>
 }
 createRoot(document.getElementById('root')!).render(<App/>)
