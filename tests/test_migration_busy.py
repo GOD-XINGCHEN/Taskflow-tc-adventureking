@@ -7,6 +7,7 @@ import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 SRC = Path(__file__).resolve().parents[1] / 'p1/codex/plugins/taskflow/src'
 sys.path.insert(0, str(SRC))
@@ -72,6 +73,48 @@ def snapshot(store):
 
 
 class MigrationBusy(unittest.TestCase):
+    def test_wal_snapshot_survives_changes_between_validation_and_copy(self):
+        import migrate as migration
+        with stores(False) as (src, dst, _):
+            with ledger(src) as db:
+                self.assertEqual(db.execute('pragma journal_mode=wal').fetchone(), ('wal',))
+            source, target = snapshot(src), snapshot(dst)
+            validate = migration.idle_run
+
+            def concurrent_write(key, raw):
+                checked = validate(key, raw)
+                if key == 's2':
+                    with ledger(src) as writer:
+                        writer.execute('update runs set body=? where id=?',
+                                       (body('s1', phase='running'), 's1'))
+                        writer.execute('delete from panel_positions')
+                        writer.execute('delete from thread_roots')
+                return checked
+
+            with patch.object(migration, 'idle_run', side_effect=concurrent_write):
+                self.assertEqual(migrate(src, dst, apply=True)['imported'], 2)
+            self.assertNotEqual(snapshot(src), source)
+            self.assertEqual(snapshot(dst), {k: target[k] | source[k] for k in target})
+            self.assert_busy(src, dst, None, True)
+
+    def test_legacy_runs_only_and_late_layout_conflict(self):
+        with stores(False) as (src, dst, _):
+            with ledger(src) as db:
+                db.execute('drop table panel_positions')
+                db.execute('drop table thread_roots')
+            with ledger(dst) as db:
+                db.execute('insert into panel_positions values (?,?,?,?)', ('s2', 2, 0, '{}'))
+            before = snapshot(dst)
+            for apply in (False, True):
+                with self.assertRaisesRegex(ValueError, 'position_conflict'):
+                    migrate(src, dst, apply=apply)
+                self.assertEqual(snapshot(dst), before)
+            with ledger(dst) as db:
+                db.execute("delete from panel_positions where run='s2'")
+            result = migrate(src, dst, apply=True)
+            self.assertEqual((result['runs'], result['positions'], result['bindings']), (2, 0, 0))
+            self.assertEqual(migrate(src, dst, apply=True)['imported'], 0)
+
     def assert_busy(self, src, dst, mapping, apply):
         before = snapshot(src), snapshot(dst)
         with self.assertRaisesRegex(ValueError, '^workspace_busy$'):

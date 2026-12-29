@@ -43,4 +43,17 @@ node tests/test_dsh_session_root.mjs
 node tests/test_dsh_models.mjs
 ~~~
 
+### 本机压力测试
+
+以下脚本使用临时目录和合成账本，不访问日常任务或调用模型。Windows 可以将命令中的 `python3` 换成 `python`。
+
+~~~sh
+python3 -I -B tests/probe_migration_stress.py --rows 4096 --kib 16
+python3 -I -B tests/probe_stdio_stress.py --clients 8 --warmup 100 --rounds 6000 --intervals 10
+~~~
+
+迁移脚本比较预检、首次导入、重复导入，逐表双向比对任务、绑定和位置，并检查 SQLite 完整性。`python_peak_mib` 仅计入 tracemalloc 跟踪的 Python 分配，未计入 SQLite 原生缓存和操作系统缓存。
+
+stdio 脚本在 Windows 或 Linux 启动共享账本的 Codex 与 DSH 服务进程，检查跨会话访问拒绝。每轮每个进程读取历史、状态和面板记录各一次，计数不含预热。采样包含常驻内存及句柄数或文件描述符数。可用 `--deadline` 限制负载运行秒数。
+
 相关接口参考 [Linux proc_pid_stat(5)](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html)、[Apple proc_info.h](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/proc_info.h) 和 [XDG Base Directory](https://specifications.freedesktop.org/basedir-spec/latest/)。

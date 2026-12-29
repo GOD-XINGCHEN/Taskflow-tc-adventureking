@@ -112,11 +112,12 @@ def migrate(source, target, *, apply=False, mapping=None):
              'target_not_empty')
     else:
         need(existing or not dst.exists() or not any(dst.iterdir()), 'target_not_empty')
-    bindings = {}
+    bindings = ()
+    new_owner = None
     with closing(connect(src)) as old:
         schema = tables(old)
         need('runs' in schema, 'not_taskflow_1x')
-        query = 'select id,owner,body from runs'
+        where = ''
         params = ()
         if mapping:
             source_root = mapping['from_root']
@@ -129,55 +130,69 @@ def migrate(source, target, *, apply=False, mapping=None):
                 separate(root, path)
             new_owner, thread = identity(mapping['to_host'], mapping['to_session'], root)
             if mapping['to_host']=='codex':
-                bindings[thread] = str(root)
-            query += ' where owner=?'
+                bindings = ((thread, str(root)),)
+            where = ' where r.owner=?'
             params = (old_owner,)
         elif 'thread_roots' in schema:
-            bindings = dict(old.execute('select thread,root from thread_roots'))
-            for value in bindings.values():
+            for value, in old.execute('select root from thread_roots'):
                 need(Path(value).is_absolute(), 'remap_required')
                 separate(dst, Path(value).resolve())
+            bindings = old.execute('select thread,root from thread_roots')
 
-        rows = []
-        positions = {}
-        for key,owner,body in old.execute(query+' order by rowid',params):
+        # Validate before creating the destination. Keep this read transaction
+        # open for both passes, so even a WAL writer cannot change the snapshot.
+        matched = False
+        for key, body in old.execute('select r.id,r.body from runs r'+where, params):
             run = idle_run(key, body)
             if mapping:
                 need(run['phase'] in CLOSED, 'finish_before_remap')
-                owner = new_owner
-            rows.append((key,owner,body))
-            if 'panel_positions' in schema:
-                pos = old.execute('select v,sequence,position from panel_positions where run=?',(key,)).fetchone()
-                if pos:
-                    positions[key] = pos
-        need(rows or not mapping, 'no_matching_session')
+            matched = True
+        need(matched or not mapping, 'no_matching_session')
 
+        if 'panel_positions' in schema:
+            query = ('select r.id,r.owner,r.body,p.run,p.v,p.sequence,p.position '
+                     'from runs r left join panel_positions p on p.run=r.id')
+        else:
+            query = 'select r.id,r.owner,r.body,null,null,null,null from runs r'
+        rows = old.execute(query+where+' order by r.rowid', params)
+        return copy_snapshot(dst, existing, apply, bindings, rows, new_owner)
+
+
+def copy_snapshot(dst, existing, apply, bindings, rows, new_owner):
+    """Stream records and layouts together. Keep only the current record in Python."""
     if apply:
         dst.mkdir(mode=0o700, parents=True, exist_ok=True)
     target_db = closing(connect(dst,apply)) if apply or existing else nullcontext()
-    imported = 0
+    imported = runs = positions = roots = 0
     with target_db as db:
         schema = prepare_target(db, existing, apply)
-        for thread,root in bindings.items():
+        for thread, root in bindings:
+            roots += 1
             prior = db.execute('select root from thread_roots where thread=?',(thread,)).fetchone() if 'thread_roots' in schema else None
             need(not prior or prior==(root,), 'binding_conflict')
             if apply and not prior:
                 db.execute('insert into thread_roots values (?,?)',(thread,root))
-        for key,owner,body in rows:
+        for key, owner, body, pos_key, version, sequence, position in rows:
+            runs += 1
+            if new_owner is not None:
+                owner = new_owner
+            layout = (version, sequence, position) if pos_key is not None else None
+            if layout is not None:
+                positions += 1
             prior = db.execute('select owner,body from runs where id=?',(key,)).fetchone() if db else None
             need(not prior or prior==(owner,body), 'run_conflict')
             pos = db.execute('select v,sequence,position from panel_positions where run=?',(key,)).fetchone() if 'panel_positions' in schema else None
-            need(not pos or pos==positions.get(key), 'position_conflict')
+            need(not pos or pos==layout, 'position_conflict')
             if not prior:
                 imported += 1
                 if apply:
                     db.execute('insert into runs values (?,?,?)',(key,owner,body))
-            if apply and not pos and key in positions:
-                db.execute('insert into panel_positions values (?,?,?,?)',(key,*positions[key]))
+            if apply and not pos and layout is not None:
+                db.execute('insert into panel_positions values (?,?,?,?)',(key,*layout))
         if apply:
             need(db.execute('pragma quick_check').fetchall()==[('ok',)], 'target_integrity')
             db.commit()
-    return dict(applied=apply, runs=len(rows), positions=len(positions), bindings=len(bindings),
+    return dict(applied=apply, runs=runs, positions=positions, bindings=roots,
                 imported=imported if apply else 0, new=imported)
 
 
