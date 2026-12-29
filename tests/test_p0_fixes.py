@@ -119,7 +119,8 @@ class Recovery(unittest.TestCase):
         z=self.finish(self.begin(p))
         for phase in ('review','delivered'):
             self.assertEqual(z['phase'],phase)
-            self.files['out.txt']='external '+phase
+            output=self.e.root/'out.txt'
+            output.write_text('external '+phase)
             for flag in (False,1):
                 self.call('revise',z,plan=p,rebase=flag,err='conflict')
             q=self.call('revise',z,plan=p,rebase=True)
@@ -127,7 +128,7 @@ class Recovery(unittest.TestCase):
             self.assertFalse(self.queue)
             with self.e.tx() as db:
                 state=self.e.get(db,q['id'])
-            self.assertEqual(state['base'],self.files)
+            self.assertEqual(state['base'],{'out.txt':'external '+phase})
             self.assertEqual(set(state['done']),{'independent'})
             self.assertNotIn('rebase',state['plan'])
             event=next(e for e in reversed(state['events']) if e['event']=='plan')
@@ -136,7 +137,7 @@ class Recovery(unittest.TestCase):
             z=self.finish(q)
             z=self.call('merge',z,revision=z['revision'])
             self.assertEqual(z['phase'],'delivered')
-            self.assertEqual(self.files['out.txt'],'7')
+            self.assertEqual(output.read_text(),'7')
 
     @unittest.skipUnless(os.name=='nt','Win32 OpenProcess error codes')
     def test_unreadable_process_identity(self):

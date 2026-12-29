@@ -21,7 +21,13 @@ from pathlib import Path
 prompt=sys.stdin.buffer.read().decode()
 task=sys.argv[1]
 assert task in prompt and 'TF_SECRET' not in os.environ
-if task=='tree':
+if task=='refs':
+    assert 'LAST_SELECTED_LINE' in prompt and 'OMIT_LINE' not in prompt
+    assert 'large.txt' in prompt and 'a'*20000 not in prompt
+    assert not Path('partial.txt').exists()
+    assert len(Path('large.txt').read_bytes()) == 20000
+    Path(sys.argv[3]).write_text('seen')
+elif task=='tree':
     p=subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(90)'])
     Path('pid').write_text(str(p.pid))
     time.sleep(90)
@@ -93,6 +99,14 @@ class Test(unittest.TestCase):
                   patch.object(codex_worker, '_build_command', command)):
             p.start()
             self.addCleanup(p.stop)
+
+    def test_long_reference_preserves_later_excerpt(self):
+        self.mock()
+        (self.root/'large.txt').write_text('a'*20000)
+        (self.root/'partial.txt').write_text('OMIT_LINE\nLAST_SELECTED_LINE')
+        self.start(node(task='refs', read=['a','z']), refs={
+            'a':dict(path='large.txt'), 'z':dict(path='partial.txt', start=2, count=1)})
+        self.assertEqual(self.wait()['done']['a']['files']['a'], 'seen')
 
     def start(self, *nodes, **opts):
         self.s = self.e.call('start', dict(plan=dict(nodes=list(nodes), authorizeModels=True, **opts)))

@@ -132,22 +132,21 @@ def _consume_event(ev, state, reported, emit):
             elif itype in ('command_execution', 'file_change', 'tool_call', 'mcp_tool_call', 'web_search'):
                 state['toolCalls'] += 1
     elif etype == 'turn.completed':
+        state['turnFailed'] = False
         tid = ev.get('turn_id')
         if isinstance(tid, str) and tid:
             state['turnId'] = tid[:128]
             delta['turnId'] = state['turnId']
         u = ev.get('usage')
-        if isinstance(u, dict):
-            inp = u.get('input_tokens')
-            cached = u.get('cached_input_tokens')
-            out = u.get('output_tokens')
-            if type(inp) is int and 0 <= inp < 10**14:
-                state['usage']['input'] = state['usage'].get('input', 0) + inp
-            if type(cached) is int and 0 <= cached < 10**14:
-                state['usage']['cached'] = state['usage'].get('cached', 0) + cached
-            if type(out) is int and 0 <= out < 10**14:
-                state['usage']['output'] = state['usage'].get('output', 0) + out
+        for field, key in (('input_tokens', 'input'), ('cached_input_tokens', 'cached'), ('output_tokens', 'output')):
+            count = u.get(field) if isinstance(u, dict) else None
+            if type(count) is int and 0 <= count < 10**14:
+                state['usage'][key] = state['usage'].get(key, 0) + count
+            elif key != 'cached':
+                state['incompleteUsage'] = True
     elif etype in ('error', 'turn.failed'):
+        if etype == 'turn.failed':
+            state['turnFailed'] = True
         msg = ev.get('message') or (ev.get('error', {}) if isinstance(ev.get('error'), dict) else {}).get('message')
         if isinstance(msg, str) and msg:
             state['eventError'] = msg[:512]
@@ -198,8 +197,45 @@ def _windows_tree(args, cwd, env, stdin, stdout, stderr):
                 proc.wait()
 
 
+def _record_turns(result, state, diagnostic=None):
+    meta = result.setdefault('workerMeta', {})
+    if state['jsonl']:
+        if state.get('threadId'):
+            meta['threadId'] = state['threadId']
+        if state.get('turnId'):
+            meta['turnId'] = state['turnId']
+        if state['turns']:
+            meta['turns'] = state['turns']
+        if state['toolCalls']:
+            meta['toolCalls'] = state['toolCalls']
+    u = state['usage']
+    if 'input' in u or 'output' in u:
+        usage = dict(requests=max(1, state['turns']))
+        if 'input' in u:
+            usage['input'] = u['input']
+        if 'cached' in u and ('input' not in u or u['cached'] <= u['input']):
+            usage['cached'] = u['cached']
+        if 'output' in u:
+            usage['output'] = u['output']
+        if 'input' in u and 'output' in u and not state.get('incompleteUsage'):
+            usage['total'] = u['input'] + u['output']
+            meta['tokensUsed'] = usage['total']
+        if 'notSent' not in result:
+            result['usage'] = usage
+    elif diagnostic is not None:
+        tokens = re.search(r'tokens used\s+([\d,]+)', diagnostic)
+        if tokens:
+            meta['tokensUsed'] = int(tokens[1].replace(',', ''))
+        if 'notSent' not in result:
+            usage = dict(requests=max(1, state['turns']))
+            if 'tokensUsed' in meta:
+                usage['total'] = meta['tokensUsed']
+            result['usage'] = usage
+
+
 def _execute(args, directory, env, inp, err, cancel, timeout, result, initial_meta=None, on_update=None):
     reader = None
+    finished = False
     state = dict(jsonl=False, turns=0, toolCalls=0, usage={}, raw=[], rawBytes=0, overflow=False, lastMessage='')
 
     def emit(payload):
@@ -255,13 +291,18 @@ def _execute(args, directory, env, inp, err, cancel, timeout, result, initial_me
                 need(remaining > 0, 'timeout')
                 need(not cancel.wait(min(.05, remaining)), 'cancelled')
             reader.join(2)
-            for k in ('observedModel', 'observedEffort', 'threadId', 'turnId'):
-                if k in reported:
-                    result[k] = reported[k]
+            finished = True
             return proc.returncode, state
     finally:
         if reader is not None:
             reader.join(1)
+            for k in ('observedModel', 'observedEffort', 'threadId', 'turnId'):
+                if k in reported:
+                    result[k] = reported[k]
+            # On interruption the caller never receives state. Drain stdout
+            # before recording usage from turns the CLI already completed.
+            if not finished:
+                _record_turns(result, state)
         if proc is not None and proc.stdout is not None:
             proc.stdout.close()
 
@@ -294,11 +335,22 @@ def run_codex_task(root, store, run_id, attempt_id, node, job, upstream_files, c
         paths = node.get('files', [])
         local = {k:v for k,v in job.get('data',{}).items() if k.startswith(('skill:','plugin:'))}
         other = {k:v for k,v in job.get('data',{}).items() if k not in local}
+        context = dump(other)
+        if len(context) > 16000:
+            # Upstream files replace same-path mounts. Keep those references
+            # inline alongside range references, outside the preview limit.
+            mounted = job.get('refPaths', {})
+            refs = {k:({'mountedFile':mounted[k]} if k in mounted and mounted[k] not in upstream_files else v)
+                    for k,v in other.items() if k.startswith('ref:')}
+            upstream = dump({k:v for k,v in other.items() if k not in refs})
+            context = dump(refs) + '\nUpstream preview: ' + upstream[:16000]
+            if len(upstream)>16000:
+                context += ' [truncated]'
         prompt = ('Work only inside the current working directory. ' +
                   ('Edit only these declared files: ' + dump(paths) if paths else
                    'Read only. Do not edit any files. Return your answer on stdout.') +
                   '\nTask: ' + node['task'] + '\nContract: ' + dump(job.get('contract', {})) +
-                  '\nUpstream and references: ' + dump(other)[:16000] +
+                  '\nUpstream and references: ' + context +
                   '\nUpstream files: ' + dump(list(upstream_files)) +
                   '\nMessages: ' + dump(job.get('mail', [])))
         if local:
@@ -333,39 +385,8 @@ def run_codex_task(root, store, run_id, attempt_id, node, job, upstream_files, c
                 result[k] = v
             reader.seek(max(0, reader.seek(0, 2) - 4096))
             diagnostic = reader.read().decode('utf8', 'replace').strip()
-        if state['jsonl']:
-            if state.get('threadId'):
-                meta['threadId'] = state['threadId']
-            if state.get('turnId'):
-                meta['turnId'] = state['turnId']
-            if state['turns']:
-                meta['turns'] = state['turns']
-            if state['toolCalls']:
-                meta['toolCalls'] = state['toolCalls']
-        u = state['usage']
-        if 'input' in u or 'output' in u:
-            usage = dict(requests=max(1, state['turns']))
-            if 'input' in u:
-                usage['input'] = u['input']
-            if 'cached' in u and ('input' not in u or u['cached'] <= u['input']):
-                usage['cached'] = u['cached']
-            if 'output' in u:
-                usage['output'] = u['output']
-            if 'input' in u and 'output' in u:
-                usage['total'] = u['input'] + u['output']
-                meta['tokensUsed'] = usage['total']
-            if 'notSent' not in result:
-                result['usage'] = usage
-        else:
-            tokens = re.search(r'tokens used\s+([\d,]+)', diagnostic)
-            if tokens:
-                meta['tokensUsed'] = int(tokens[1].replace(',', ''))
-            if 'notSent' not in result:
-                usage = dict(requests=max(1, state['turns']))
-                if 'tokensUsed' in meta:
-                    usage['total'] = meta['tokensUsed']
-                result['usage'] = usage
-        if code:
+        _record_turns(result, state, diagnostic)
+        if code or state.get('turnFailed'):
             meta['diagnostic'] = 'node_tools worker exited' if relay_env else (state.get('eventError') or diagnostic)[-512:]
             return dict(result, error='codex_exit')
         if state['jsonl']:

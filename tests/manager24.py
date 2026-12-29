@@ -1,5 +1,6 @@
-"""Foreground only. In-memory SQLite, transport, target and deterministic executor queue."""
+"""Foreground only. In-memory SQLite, mocked transport and disposable output files."""
 import contextlib, json, os, socket, sqlite3, subprocess, sys, threading, unittest
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -9,9 +10,11 @@ from planner import digest,dump
 
 def deny(*a,**kw):raise AssertionError('live operation forbidden')
 class Lab(core.Engine):
-    def __init__(self):
-        self.root=Path.cwd().resolve()
-        self.store=self.root/'virtual-store'
+    def __init__(self,folder):
+        self.root=folder/'project'
+        self.store=folder/'store'
+        self.root.mkdir()
+        self.store.mkdir()
         self.owner='test';self.birth=0;self.session=digest(['one',str(self.root)])
         self.mem=sqlite3.connect(':memory:')
         self.mem.execute('create table runs(id text primary key,owner text,body text)')
@@ -34,9 +37,10 @@ def answer(value=1,cost=1,status=200,**kw):
     return status,dict(body,**kw)
 class Test(unittest.TestCase):
     def setUp(self):
-        self.e=Lab();self.addCleanup(self.e.mem.close)
+        folder=Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.e=Lab(folder);self.addCleanup(self.e.mem.close)
         self.menu=[dict(model='jade',efforts=['deliberate','swift']),dict(model='oak',efforts=['v4']),dict(model='ice',efforts=[])]
-        self.calls=[];self.queue=[];self.responses=[];self.files={}
+        self.calls=[];self.queue=[];self.responses=[]
         me=self
         class Peer:
             def __init__(peer,host,port,timeout):
@@ -54,9 +58,7 @@ class Test(unittest.TestCase):
         for p in [patch.object(core.leases,'birth',return_value=0),patch.dict(os.environ,env,clear=True),patch.object(threading.Thread,'start',deny),
                   patch.object(subprocess,'Popen',deny),patch.object(socket,'socket',deny),
                   patch.object(core,'threading',SimpleNamespace(Thread=deferred,Timer=deny)),
-                  patch.object(provider.http.client,'HTTPConnection',Peer),
-                  patch.object(core,'current',lambda path:self.files.get(path.name)),
-                  patch.object(core,'write',lambda path,v:self.files.update({path.name:v}))]:
+                  patch.object(provider.http.client,'HTTPConnection',Peer)]:
             p.start();self.addCleanup(p.stop)
     def call(self,op,s=None,err=None,**kw):
         if s:kw.update(id=s['id'],v=s['v'])
@@ -88,7 +90,7 @@ class Test(unittest.TestCase):
             z=self.finish(s);self.assertEqual(set(z['attempts'][-1]['upstream']),set(keys))
             self.assertEqual([(x['model'],x['reasoning_effort']) for x in self.calls[-count:]],[(n['model'],n['effort']) for n in branches])
             self.assertEqual(self.call('merge',z,revision=z['revision'])['phase'],'delivered')
-            self.assertEqual(self.files['out.txt'],str(count))
+            self.assertEqual((self.e.root/'out.txt').read_text(),str(count))
     def test_cost_history_override_isolation(self):
         n=worker(fallbacks=[route('ice'),route('oak','v4',.5)],routing='cost')
         p=graph(n,budget=6)

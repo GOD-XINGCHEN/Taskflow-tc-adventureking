@@ -23,8 +23,19 @@ def request(job,n):
             res=conn.getresponse()
             status=res.status
             if status!=200:observed['error']='model_http_'+str(status)
-            data=json.loads(res.read(4000000))
+            limit=4_000_000
+            # HTTPResponse.read(n) can return a short body and updates length in place.
+            length=getattr(res,'length',None)
+            if isinstance(length,int) and length>limit:
+                raise http.client.HTTPException('response too large')
+            raw=res.read(limit+1)
+            if len(raw)>limit:raise http.client.HTTPException('response too large')
+            if isinstance(length,int) and len(raw)<length:
+                raise http.client.IncompleteRead(raw,length-len(raw))
+            data=json.loads(raw)
             if not isinstance(data,dict):raise ValueError()
+        except (OSError,http.client.HTTPException):
+            observed.setdefault('error','model_transport');return observed
         except Exception:
             observed.setdefault('error','invalid_generation');return observed
         u=data.get('usage')

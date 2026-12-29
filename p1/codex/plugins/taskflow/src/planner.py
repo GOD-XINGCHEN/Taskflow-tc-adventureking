@@ -67,7 +67,10 @@ def available(p,c,complete,running,held=(),draining=()):
         return cache[i]
     cache={};by={n['id']:n for n in ns}
     waiting=[n for n in ns if n['id'] not in held and n['id'] not in complete and n['id'] not in running and set(n.get('needs',[]))<=complete]
-    busy=sum(roles[i]=='manager' for i in running)+sum(a['role']=='manager' for a in draining)
+    # Projection stores end times. Live leases keep the actual assigned role,
+    # even when a resume re-plans the roles of the remaining work.
+    busy=sum((a.get('role',roles[i]) if isinstance(a,dict) else roles[i])=='manager'
+             for i,a in running.items())+sum(a['role']=='manager' for a in draining)
     out=[]
     # Stable sort keeps the approved node order for equal critical paths and costs.
     for n in sorted(waiting,key=lambda n:(-remaining(n['id']),-length(p,n,roles[n['id']]))):

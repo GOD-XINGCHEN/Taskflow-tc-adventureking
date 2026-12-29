@@ -1,8 +1,8 @@
 """Deployment facts, session-local evidence and manager-authorized choices."""
 import json, os, re, worker_discovery
 from pathlib import Path
-from planner import need, amount
-from lifecycle import can_afford, totals
+from planner import need, amount, decide, available
+from lifecycle import can_afford, credits, totals, spent_decimal, reserved_decimal
 
 def label(v):
     return isinstance(v,str) and 0<len(v)<=256 and v.strip()==v and v.isprintable()
@@ -145,13 +145,43 @@ def retry_nodes(s,op):
     return {i:op for i,a in latest.items() if op=='retry' or a.get('notSent')}
 
 def advice(s,facts):
-    return {n['id']:compare(s,n,facts,used(s,n,sent_only=True)) for n in s['plan']['nodes']
-            if n.get('provider') and n['id'] not in s['done'] and n['id'] not in s['active']}
+    p=s['plan']
+    pending={n['id']:n for n in p['nodes'] if n['id'] not in s['done'] and n['id'] not in s['active']}
+    if not any(n.get('provider') for n in pending.values()):return {}
+    order=list(pending)
+    if p.get('budget') is not None and len(pending)>1:
+        # A revision can still carry the old decision. Project the proposed plan
+        # on a copy, giving the live ready queue priority over future starts.
+        projected=dict(p,nodes=[dict(n) for n in p['nodes']])
+        chosen=decide(projected,s['done']).get('chosen')
+        if chosen:
+            draining=[dict(role=a.get('role')) for a in s.get('draining',{}).values()]
+            ready=available(projected,chosen,set(s['done']),s['active'],s.get('held',[]),draining)
+            order=[n['id'] for n in ready]
+            order+=[i for i in chosen['timeline'] if i in pending and i not in order]
+    trial=dict(s,active=s['active'].copy())
+    routes={}
+    for i in order:
+        n=pending[i]
+        if n.get('provider'):
+            match=compare(trial,n,facts,used(s,n,sent_only=True))
+            routes[i]=match
+            if match['selected'] is None:
+                # Keep an individually affordable quote for the aggregate
+                # forecast without treating it as an admitted route.
+                if any(row['excluded']=='budget' for row in match['comparison']):
+                    standalone=compare(s,n,facts,used(s,n,sent_only=True))['selected']
+                    if standalone is not None:match['standalone']=standalone
+                continue
+            n=match['selected']
+        # Reserve the selected quote only. These are not real attempts.
+        trial['active'][i]=dict(id=None,reserve=n.get('credits',0))
+    return routes
 
 def request(s):
     if s['phase'] not in ('conflict','budget','repair','blocked'):return None
     t=totals(s)
-    reserved=sum(a['reserve'] for a in [*s['active'].values(),*s.get('draining',{}).values()])
+    reserved=float(reserved_decimal(s))
     budget=s['plan'].get('budget')
     return dict(reason=s.get('error') or s['decision'].get('block'),phase=s['phase'],
                 failures=[dict(node=a['node'],ticket=a['id'],error=a['error'],model=a.get('model'),effort=a.get('effort'))
@@ -183,14 +213,22 @@ def experience(db,owner):
 
 def outlook(trial,decision,options):
     pending=[n for n in trial['plan']['nodes'] if n['id'] not in trial['done'] and n['id'] not in trial['active']]
-    costs=[options[n['id']]['selected'] if n.get('provider') else n for n in pending]
+    costs=[(options[n['id']]['selected'] or options[n['id']].get('standalone')) if n.get('provider') else n for n in pending]
     missing=[n['id'] for n,c in zip(pending,costs) if c is None or c.get('credits') is None and n.get('provider')]
-    reserve=sum(a['reserve'] for a in [*trial['active'].values(),*trial.get('draining',{}).values()])
-    known=totals(trial)['reported']['credits'] or 0
+    reserve=reserved_decimal(trial)
+    known=spent_decimal(trial)
     cap=trial['plan'].get('budget')
-    planned=sum(c.get('credits',0) for c in costs if c is not None)
+    planned=credits(c.get('credits',0) for c in costs if c is not None)
     blocked=[i for i,x in options.items() if x['selected'] is None]
+    # A budget exclusion can also mean missing usage or an unpriced model.
+    # Count only a provable lower bound, never a rejected primary on top of a fallback.
+    minimum=[]
+    for i in blocked:
+        if i not in missing:continue
+        quotes=[r['choice'].get('credits') for r in options[i].get('comparison',[]) if r['excluded']=='budget']
+        if quotes and None not in quotes:minimum.append(min(credits([v]) for v in quotes))
+    limit=credits([cap]) if cap is not None else None
     return dict(block=decision.get('block'),unroutable=blocked,unpricedOrBlocked=missing,
-                pendingCredits=planned if not missing else None,reserved=reserve,reported=totals(trial)['reported']['credits'],
-                budget=cap,overBudget=cap is not None and (known+reserve+planned>cap or bool(pending) and known>=cap),
+                pendingCredits=float(planned) if not missing else None,reserved=float(reserve),reported=totals(trial)['reported']['credits'],
+                budget=cap,overBudget=limit is not None and (credits([known,reserve,planned,*minimum])>limit or bool(pending) and known>=limit),
                 projectedSeconds=decision.get('chosen',{}).get('seconds'),advisoryOnly=True)

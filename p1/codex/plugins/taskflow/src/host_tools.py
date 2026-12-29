@@ -44,7 +44,10 @@ class Mailbox:
         try:
             while not req.ready.wait(.08):
                 need(not access.is_set(),'plugin_cancelled')
-                need(time.monotonic()<req.expires,'host_timeout')
+                with self.lock:
+                    if req.ready.is_set():
+                        break
+                    need(time.monotonic()<req.expires,'host_timeout')
             need(req.text is not None,'host_declined')
             need(not access.is_set(),'plugin_cancelled')
             return req.text

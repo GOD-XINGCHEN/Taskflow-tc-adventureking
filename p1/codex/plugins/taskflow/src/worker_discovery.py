@@ -11,13 +11,22 @@ from pathlib import Path
 from deployment import codex_home
 
 
+def _windows_apps():
+    base = os.getenv('ProgramW6432') or os.getenv('ProgramFiles') or r'C:\Program Files'
+    return Path(base) / 'WindowsApps'
+
+
 def _candidates():
     if 'TF_CODEX_BIN' in os.environ:
         yield 'env', Path(os.environ['TF_CODEX_BIN'])
         return  # Invalid explicit configuration fails closed.
     if os.name == 'nt' and os.getenv('SYSTEMROOT'):
-        yield from (('windowsapps', p) for p in sorted(Path(r'C:\Program Files\WindowsApps').glob(
-            'OpenAI.Codex_*/app/resources/codex.exe'), reverse=True))
+        roots = [_windows_apps()]
+        if os.getenv('ProgramFiles'):
+            roots.append(Path(os.getenv('ProgramFiles')) / 'WindowsApps')
+        for directory in dict.fromkeys(roots):
+            yield from (('windowsapps', p) for p in sorted(directory.glob(
+                'OpenAI.Codex_*/app/resources/codex.exe'), reverse=True))
     if os.name == 'nt' and os.getenv('USERPROFILE'):
         extensions = Path(os.environ['USERPROFILE']) / '.vscode/extensions'
         yield from (('vscode', p) for p in sorted(extensions.glob(
@@ -29,15 +38,24 @@ def _candidates():
 
 
 @lru_cache(maxsize=16)
+def _probe_version(exe, mtime, flag):
+    args = [str(exe), '--version']
+    probe = subprocess.run(args, capture_output=True, timeout=5,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    if probe.returncode != 0:
+        raise subprocess.CalledProcessError(probe.returncode, args)
+    return probe.stdout.decode('utf8', 'replace').strip().split()[-1][:128]
+
+
 def _version(exe, mtime, flag):
+    # Convert failures outside the cache so transient errors can be retried.
     try:
-        probe = subprocess.run([str(exe), '--version'], capture_output=True, timeout=5,
-                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        if probe.returncode == 0:
-            return probe.stdout.decode('utf8', 'replace').strip().split()[-1][:128]
+        return _probe_version(exe, mtime, flag)
     except (OSError, subprocess.SubprocessError, IndexError):
-        pass
-    return None
+        return None
+
+
+_version.cache_clear = _probe_version.cache_clear
 
 
 def _codex_defaults():

@@ -54,6 +54,33 @@ def _read_source(path: Path) -> tuple[Path, bytes]:
     return path, data
 
 
+def _quoted_value(lines, i, value, multiline):
+    quote = value[0]
+    escape = "'" if quote == "'" else '\\'
+    part = value[1:]
+    body = []
+    while True:
+        j = 0
+        while j < len(part):
+            char = part[j]
+            j += 1
+            # Consume doubled apostrophes or escaped double quotes and backslashes first.
+            if char == escape and j < len(part) and part[j] in (quote, escape):
+                char = part[j]
+                j += 1
+            elif char == quote and j == len(part):
+                return ''.join(body).strip(), i
+            elif quote == '"' and char == '\\' and j == len(part):
+                break
+            body.append(char)
+        else:
+            body.append(' ')
+        need(multiline and i < len(lines) and (not lines[i] or lines[i].startswith((' ', '\t'))),
+             'skill_frontmatter')
+        part = lines[i].strip()
+        i += 1
+
+
 def _metadata(path: Path, text: str) -> tuple[str, str]:
     fields = {}
     lines = text.splitlines()
@@ -76,12 +103,7 @@ def _metadata(path: Path, text: str) -> tuple[str, str]:
                 value = (' ' if value.startswith('>') else '\n').join(body).strip()
                 need(value, 'skill_frontmatter')
             elif value.startswith(("'", '"')):
-                while (key=='description' and not value.endswith(value[0]) and i<len(lines)
-                       and (not lines[i] or lines[i].startswith((' ','\t')))):
-                    value += ' '+lines[i].strip()
-                    i += 1
-                need(len(value) >= 2 and value[-1] == value[0], 'skill_frontmatter')
-                value = value[1:-1].strip().replace("''","'")
+                value, i = _quoted_value(lines, i, value, key=='description')
             else:
                 need(value not in ('|', '>', '|-', '>-', '|+', '>+'), 'skill_frontmatter')
             fields[key] = value

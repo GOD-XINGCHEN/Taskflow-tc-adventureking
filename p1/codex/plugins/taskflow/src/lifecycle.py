@@ -2,9 +2,45 @@
 from planner import need,digest,dump,amount,decide
 import time,os
 from leases import revoke
+from decimal import Decimal,localcontext
+
+# Finite wire prices can span 1e-324 to 1e308 in the same ledger.
+_CREDIT_PRECISION=660
+
+def credits(values):
+    """Add prices in the decimal units used by the wire format."""
+    with localcontext() as ctx:
+        ctx.prec=_CREDIT_PRECISION
+        return sum((Decimal(str(v)) for v in values),Decimal(0))
+
+def spent_decimal(s):
+    return credits(x['credits'] for x in s['usage'] if x.get('credits') is not None)
+
+def reserved_decimal(s):
+    return credits(a.get('reserve',0) for a in [*s['active'].values(),*s.get('draining',{}).values()])
+
+def reserve_agent(s,node):
+    """Assign each live agent its share of unused credit under the writer lock."""
+    import math
+    active=s['active']
+    own=active[node]
+    if own.get('allocated'):return own['reserve']
+    cap=credits([s['plan']['budget']])
+    spent=spent_decimal(s)
+    pending=reserved_decimal(s)
+    unpriced=sum(x.get('provider')=='agent' and not x.get('allocated') for x in active.values())
+    with localcontext() as ctx:
+        ctx.prec=_CREDIT_PRECISION
+        share=credits([own['reserve']])+max(Decimal(0),cap-spent-pending)/unpriced
+    limit=float(share)
+    if Decimal(str(limit))>share:limit=math.nextafter(limit,0)
+    own.update(reserve=limit,allocated=True)
+    return limit
+
 def totals(s):
     fields=['requests','input','cached','output','credits']
-    known={k:sum(x[k] for x in s['usage'] if x.get(k)!=None) for k in fields}
+    known={k:sum(x[k] for x in s['usage'] if x.get(k)!=None) for k in fields if k!='credits'}
+    known['credits']=float(spent_decimal(s))
     seen={x['attempt'] for x in s['usage'] if x.get('final') and x.get('attempt')}
     missing=[a['id'] for a in s['attempts'] if a.get('provider') and not a.get('notSent') and a['id'] not in seen]
     absent={k:[x['key'] for x in s['usage'] if x.get(k) is None] for k in fields}
@@ -14,7 +50,7 @@ def totals(s):
         parts[role]={}
         for k in fields:
             values=[x[k] for x in group if x.get(k) is not None]
-            parts[role][k]=sum(values) if values else None
+            parts[role][k]=(float(credits(values)) if k=='credits' else sum(values)) if values else None
         valid=[x for x in group if x.get('input') is not None and x.get('cached') is not None]
         parts[role]['uncached']=sum(x['input']-x['cached'] for x in valid) if valid else None
     return dict(byRole=parts,unknownByField=absent,reported={k:known[k] if any(x.get(k)!=None for x in s['usage']) else None for k in fields},
@@ -32,7 +68,9 @@ def account(s,row):
     if 'final' in row:need(type(row['final']) is bool,'invalid_usage')
     old=next((x for x in s['usage'] if x['key']==key),None)
     if old:
-        need(all(k not in row or digest(row[k])==digest(v) for k,v in old.items() if v is not None),'usage_conflict')
+        need(all(k not in row or digest(row[k])==digest(v) or
+                 (k=='final' and v is False and row[k] is True)
+                 for k,v in old.items() if v is not None),'usage_conflict')
         row={**old,**row}
     for k in ('input','cached','output','requests','total'):
         v=row.get(k)
@@ -49,16 +87,23 @@ def account(s,row):
 def can_afford(s,n):
     budget=s['plan'].get('budget')
     if budget is None:return True
-    t=totals(s);known=t['reported']['credits'] or 0
-    pending=sum(a.get('reserve',0) for a in [*s['active'].values(),*s.get('draining',{}).values()])
-    if n.get('provider') and (n.get('credits') is None or t['unknownCredits'] or set(t['missing'])-{a['id'] for a in s['active'].values()}):return False
-    return known<budget and known+pending+n.get('credits',0)<=budget
+    if n.get('provider'):
+        t=totals(s)
+        if n.get('credits') is None or t['unknownCredits'] or set(t['missing'])-{a['id'] for a in s['active'].values()}:return False
+    known=spent_decimal(s)
+    cap=Decimal(str(budget))
+    return known<cap and credits([known,reserved_decimal(s),n.get('credits',0)])<=cap
 def guard_tests(old,new):
     # Keep required behaviour, including the operand behind a verifier's self.
     # Additional checks are allowed; expected data remain versioned inputs.
     need(new.get('minTests',0)>=old.get('minTests',0),'weakened')
     if 'targetCredits' in old:
         need('targetCredits' in new and new['targetCredits']<=old['targetCredits'],'weakened')
+    if old.get('visibleRequired'):
+        need(new.get('visibleRequired') is True,'weakened')
+        # A blocked plan can still supply its first visible test.
+        if old.get('visible'):
+            need(digest(old['visible'])==digest(new.get('visible')),'weakened')
     from collections import Counter
     by={n['id']:n for n in new['nodes']}
     def unique(spec,name):
@@ -97,8 +142,10 @@ def guard_tests(old,new):
             # Writers produce the tested artifact. Fileless readers measure it.
             observer=(src.get('kind')=='verify' or
                       (not src.get('files') and ('workspace' in src or deps or
-                       (dynamic and src.get('kind')!='implement'))))
+                       (dynamic and src.get('kind','implement')!='implement'))))
             if observer:
+                # A missing action can require a manual ticket. Explicit null is a value.
+                need(dynamic==('action' not in target),'weakened')
                 if src.get('fallbacks'):need(digest(src.get('credits'))==digest(target.get('credits')),'weakened')
                 for attr in ('action','provider','task','model','effort','fallbacks','routing','maxTurns','timeoutSeconds','kind','files','workspace','checkout','tools','needs','read','plugins','skills','pluginCalls'):
                     need(digest(src.get(attr))==digest(target.get(attr)),'weakened')
@@ -123,15 +170,25 @@ def guard_tests(old,new):
                 need(not (before-Counter(map(digest,nxt.get('checks',[])))),'weakened')
             if 'suite' in t:
                 need(all(t.get(k)==nxt.get(k) for k in ('suite','case','sha256')),'weakened')
+                # A plan suite sees every node value and every owned file.
+                if prior is old:
+                    for key in original:bind(key)
+                else:
+                    # Node suites receive self and all scoped job inputs.
+                    bind(prior['id'])
+                    for key in prior.get('read',[]):
+                        need(key in after.get('read',[]),'weakened')
+                        bind('ref:'+key)
                 for dep in prior.get('needs',[]):bind(dep)
                 need(set(prior.get('needs',[]))<=set(after.get('needs',[])),'weakened')
-            else:
-                need('suite' not in nxt and not (operands(t)-operands(nxt)),'weakened')
-                for c in t.get('checks',[]):
-                    for key in reads(c.get('expr')):
-                        if key=='self' and prior is not old:
-                            bind(prior['id'])
-                        else:bind(key)
+            else:need('suite' not in nxt,'weakened')
+            # Explicit assertions run even when a pinned suite also runs.
+            need(not (operands(t)-operands(nxt)),'weakened')
+            for c in t.get('checks',[]):
+                for key in reads(c.get('expr')):
+                    if key=='self' and prior is not old:
+                        bind(prior['id'])
+                    else:bind(key)
 def route(s,op,arg,note):
     phase=s['phase']
     if op=='send':
@@ -143,6 +200,7 @@ def route(s,op,arg,note):
     elif op=='usage':account(s,arg['row'])
     elif op=='reject':
         need(phase in ('approval','review','conflict','repair'),'phase')
+        revoke(s,list(s['active']),'rejected')
         s.update(phase='rejected',error=arg.get('reason','rejected'))
     elif op=='pause':
         need(phase in ('running','input'),'phase')

@@ -1,9 +1,11 @@
 import os,sys,sqlite3,json,uuid,time,subprocess,threading,contextlib,base64,ntpath
+import stat
 from deployment import private_directory
 from pathlib import Path
+from contextvars import ContextVar
 from planner import need,Refusal,check,digest,dump,decide,available,amount,re
 from unit import run,execute
-from lifecycle import account,totals,route,can_afford,guard_tests,amend
+from lifecycle import account,totals,route,can_afford,reserve_agent,guard_tests,amend
 import agent_worker,attempt_sandbox,codex_worker,routing,provider,visible,controls,leases,workspace,references
 import node_catalog, node_plugins, host_tools
 from gates import trusted_test,validate_node,validate_plan
@@ -30,17 +32,101 @@ def current(f):
     need(f.is_file(),'path_conflict')
     need(f.stat().st_size<=4_000_000,'size')
     return f.read_bytes().decode('utf8')
+
+# The ledger transaction can roll back after os.replace succeeded. Persist
+# the identity of each staged file before replacement, so recovery never
+# takes ownership merely because someone wrote identical contents.
+_receipt=ContextVar('delivery_receipt',default=None)
+def birth_ns(path,info):
+    # NTFS can carry the old name's creation time over to an incoming file.
+    # The volume and file reference number survive the rename unchanged.
+    if os.name=='nt':return None
+    # In-place edits can be reverted without replacing the file. Prefer
+    # creation time to mtime so an exact restoration can still be rolled back.
+    if hasattr(info,'st_birthtime_ns'):return info.st_birthtime_ns
+    if hasattr(info,'st_birthtime'):return info.st_birthtime
+    if sys.platform=='linux':
+        import ctypes,struct
+        # Linux statx UAPI. Python's Linux stat_result omits birth time.
+        fn=getattr(ctypes.CDLL(None),'statx',None)
+        if fn:
+            buf=ctypes.create_string_buffer(256)
+            at_fdcwd,at_symlink_nofollow,ino_btime=-100,0x100,0x900
+            if fn(at_fdcwd,os.fsencode(path),at_symlink_nofollow,ino_btime,buf)==0:
+                if struct.unpack_from('=I',buf)[0]&ino_btime==ino_btime:
+                    need(struct.unpack_from('=Q',buf,0x20)[0]==info.st_ino,'conflict')
+                    secs,nanos=struct.unpack_from('=qI',buf,0x50)
+                    return secs*10**9+nanos
+    return info.st_mtime_ns
+
+def file_identity(path,info,staged=None,staged_size=None):
+    size=info.st_size if staged_size is None else staged_size
+    return digest([str(path),info.st_dev,info.st_ino,birth_ns(staged or path,info),size])
+
+def identity(f,staged_size=None):
+    try:info=f.lstat()
+    except FileNotFoundError:return None
+    need(info.st_ino and info.st_nlink==1 and stat.S_ISREG(info.st_mode),'conflict')
+    return file_identity(f,info,staged_size=staged_size)
+
+def verify_target(f,p,k):
+    old=p['before'][k]
+    expected=p.get('beforeIds',{}).get(k)
+    need((old is None or expected) and current(f)==old and identity(f)==expected,'conflict')
+
+def receipt_info(path,p):
+    try:info=path.lstat()
+    except FileNotFoundError:raise Refusal('receipt') from None
+    need(stat.S_ISREG(info.st_mode) and info.st_nlink==1 and info.st_ino
+         and not path.is_symlink() and not path.is_junction(),'receipt')
+    key=[info.st_dev,info.st_ino]
+    need(p.get('receiptId',key)==key,'receipt')
+    return info
+
+@contextlib.contextmanager
+def open_receipt(path,p,mode):
+    info=receipt_info(path,p)
+    flags=os.O_RDONLY if mode=='rb' else os.O_WRONLY|os.O_APPEND
+    fd=os.open(path,flags|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_BINARY',0))
+    with os.fdopen(fd,mode) as record:
+        actual=os.fstat(record.fileno())
+        need(os.path.samestat(info,actual) and actual.st_nlink==1,'receipt')
+        yield record
+
+def stamp(path,p,value):
+    with open_receipt(path,p,'ab') as record:
+        record.write((value+'\n').encode('ascii'))
+        record.flush();os.fsync(record.fileno())
+
 def write(f,text):
+    receipt=_receipt.get()
+    if receipt:path,p,k,root=receipt
     if text is None:
+        if receipt:verify_target(clean(root,k),p,k)
         if f.exists():f.unlink()
+        if receipt:stamp(path,p,'-'+digest(k))
         return
     f.parent.mkdir(exist_ok=True,parents=True)
     tmp=f.with_name('.tf-'+uid())
     handle=tmp.open('xb')
     try:
         with handle as t:
+            if os.name == 'posix' and f.exists():
+                # Replacing an existing script or private report must not
+                # reset its access bits to those of a new file under umask.
+                os.fchmod(t.fileno(), f.stat().st_mode & 0o777)
             t.write(text.encode());t.flush();os.fsync(t.fileno())
+        if receipt:
+            if not p['rollback']:
+                staged=file_identity(f,tmp.stat(),tmp)
+                stamp(path,p,staged)
+            verify_target(clean(root,k),p,k)
         os.replace(tmp,f)
+        if receipt:
+            if p['rollback']:stamp(path,p,'-'+digest(k))
+            else:
+                p['owned'][k]=staged
+                p['applied'].append(k)
     finally:
         tmp.unlink(missing_ok=True)
 def snapshot(root,p):
@@ -80,6 +166,10 @@ def snapshot(root,p):
     validate_plan(p)
     visible.check(p,outputs)
     return refs,outputs
+
+def report_baseline(root,base):
+    need(not any(k.lower()=='output.md' and k!='output.md' or k.lower().startswith('output.md/') for k in base),'report_path')
+    return current(clean(root,'output.md'))
 def assertions(spec,data):
     tests=spec.get('tests',[])
     required=spec.get('required',[])
@@ -94,9 +184,8 @@ def assertions(spec,data):
             status,evidence=trusted_test(t,data)
             out.append(evidence)
             if status:return status,out
-            continue
-        if not t.get('checks'):return 'zero_tests',out
-        for c in t['checks']:
+        elif not t.get('checks'):return 'zero_tests',out
+        for c in t.get('checks',[]):
             try:
                 value=run(c['expr'],data)
                 ok=dump(value)==dump(c['expected'])
@@ -106,26 +195,132 @@ def assertions(spec,data):
     return None,out
 def collect(s):
     return {k:v for d in s['done'].values() for k,v in d['files'].items()}
-def integration_gap(plan):
+def plan_decision(store,p,done):
+    decision=workspace.check_plan(store,p,decide(p,done))
+    if p.get('visibleRequired') and not p.get('visible'):
+        decision.update(block='visible_host_unavailable',recover='provide a visible panel test with file, button, watch, expected')
+    return decision
+def integration_gap(plan,refs=None):
     # Check only required, executable assertions on the final output namespace.
-    def inputs(x):
-        if not isinstance(x,dict):return set()
-        if x.get('op')=='read':return {x['key']}
-        if x.get('op') in ('literal',None):return set()
-        return set().union(*(inputs(v) for v in x.get('args',[])))
     required=plan.get('required',[])
     if not required:return 'integration_required'
+    actions={n['id']:n for n in plan['nodes']
+             if 'action' in n and not n.get('provider') and 'workspace' not in n}
+    text_refs={k for k,v in (refs or {}).items() if isinstance(v,str)}
+    shapes={}
+    def same(a,b,depth=0):
+        # Python considers True, 1 and 1.0 equal even inside nested literals.
+        nonlocal remaining
+        remaining-=1
+        if remaining<0:return False
+        if a is b:return True
+        if type(a) is not type(b) or depth>128:return False
+        if isinstance(a,(tuple,list)):
+            return len(a)==len(b) and all(same(x,y,depth+1) for x,y in zip(a,b))
+        if isinstance(a,dict):
+            return a.keys()==b.keys() and all(same(a[k],b[k],depth+1) for k in a)
+        if isinstance(a,float):return repr(a)==repr(b)
+        return a==b
+
+    def shape(value,depth):
+        # Follow node actions for type information only. A read must remain a
+        # dependency even when its producer currently returns a literal.
+        if depth>40:return None
+        op,arg=value
+        if op=='literal':return arg
+        if op in ('concat','upper','encode','text_ref'):return str
+        if op=='read':
+            if arg.startswith('file:'):return str
+            if arg in actions and arg not in shapes:
+                shapes[arg]=None
+                node=actions[arg]
+                shapes[arg]=shape(inputs(node['action'],0,node)[0],depth+1)
+            return shapes.get(arg)
+        if op=='get' and len(arg)==2:
+            source=shape(arg[0],depth+1)
+            if source is str or isinstance(source,str):return str
+            if arg[1][0]=='literal':
+                try:return source[arg[1][1]]
+                except (IndexError,KeyError,TypeError):pass
+        return None
+
+    def is_text(value,depth):
+        source=shape(value,depth)
+        return source is str or isinstance(source,str)
+
+    def inputs(x,depth=0,node=None):
+        # Compare effective arguments without executing a worker or a delay.
+        nonlocal remaining
+        remaining-=1
+        if depth>40 or remaining<0:return ('unknown',object()),set()
+        op=x.get('op') if isinstance(x,dict) else None
+        if op is None:return ('literal',x),set()
+        if op=='literal':return ('literal',x.get('value')),set()
+        if op=='read':
+            key=x['key']
+            if not isinstance(key,str):return ('unknown',object()),set()
+            if node and key.startswith('ref:') and key[4:] in node.get('read',[]):
+                # snapshot permits non-text assets only with checkout.
+                name=key[4:]
+                if name in text_refs or (refs is None and name in plan.get('refs',{}) and not node.get('checkout')):
+                    return ('text_ref',key),{key}
+            return ('read',key),{key}
+        args=x.get('args',[])
+        if op=='wait':return inputs(args[1],depth+1,node) if len(args)>1 else (('unknown',object()),set())
+        if op in ('json','encode','upper','int'):args=args[:1]
+        if op in ('get','contains','equal'):args=args[:2]
+        if len(args)>remaining:
+            remaining=-1
+            return ('unknown',object()),set()
+        parts=[inputs(v,depth+1,node) for v in args]
+        values=[v for v,_ in parts]
+        reads=set().union(*(keys for _,keys in parts))
+        # Cancel a round trip symbolically. Repeated encoding of even a short
+        # string can otherwise produce exponentially many backslashes.
+        if op=='json' and values and values[0][0]=='encode' and values[0][1]:
+            return values[0][1][0],reads
+        if op=='concat':
+            nonempty=[v for v in values if v!=('literal','')]
+            if len(nonempty)==1 and is_text(nonempty[0],depth):
+                return nonempty[0],reads
+        if all(v[0]=='literal' for v in values):
+            constants=[v[1] for v in values]
+            try:
+                if op=='get' and len(constants)==2:
+                    return ('literal',constants[0][constants[1]]),set()
+                if op in ('add','sub','mul','div') and len(constants)==2 and all(
+                        type(v) in (int,float) and abs(v)<=1e100 for v in constants):
+                    a,b=constants
+                    if op=='add':return ('literal',a+b),set()
+                    if op=='sub':return ('literal',a-b),set()
+                    if op=='mul':return ('literal',a*b),set()
+                    if b:return ('literal',a/b),set()
+                if op=='int' and constants and type(constants[0]) in (bool,int,float):
+                    return ('literal',int(constants[0])),set()
+                if op=='concat' and all(isinstance(v,str) for v in constants) and sum(map(len,constants))<=65536:
+                    return ('literal',''.join(constants)),set()
+                if constants and isinstance(constants[0],str) and len(constants[0])<=65536:
+                    text=constants[0]
+                    if op=='json':return ('literal',json.loads(text)),set()
+                    if op=='upper':return ('literal',text.upper()),set()
+                    if op=='int' and len(text)<=100:return ('literal',int(text)),set()
+            except (IndexError,KeyError,TypeError,ValueError,OverflowError,RecursionError):pass
+        if len(values)==2:
+            left,right=values
+            if op=='equal' and same(left,right):return ('literal',True),set()
+            if op=='contains' and (right==('literal','') or same(left,right)) and is_text(left,depth):
+                return ('literal',True),set()
+        return (op,values),reads
     covered=set()
     for test in plan.get('tests',[]):
         if test['id'] not in required:continue
         if 'suite' in test:return None  # assertions() executes the pinned suite on all outputs
         for check in test.get('checks',[]):
-            expr=check.get('expr')
-            if isinstance(expr,dict):
-                args=expr.get('args',[])
-                if expr.get('op')=='equal' and len(args)==2 and args[0]==args[1]:continue
-                if expr.get('op')=='contains' and len(args)==2 and args[1]=='':continue
-            covered.update(inputs(expr))
+            # Bound traversal independently per check, including comparisons.
+            remaining=16384
+            _,reads=inputs(check.get('expr'))
+            if remaining>=0:covered.update(reads)
+            else:shapes.clear()
     upstream={k for n in plan['nodes'] for k in n.get('needs',[])}
     outputs={'file:'+f for n in plan['nodes'] for f in n.get('files',[])}
     outputs.update(n['id'] for n in plan['nodes'] if not n.get('files') and n['id'] not in upstream)
@@ -185,7 +380,7 @@ def final(s,mandatory=False):
     try:
         error,checks=assertions(s['plan'],data)
         if mandatory and not error:
-            error=integration_gap(s['plan'])
+            error=integration_gap(s['plan'],s.get('refs'))
             if not checks and not error:error='integration_required'
         minimum=s['plan'].get('minTests',0)
         if not error and minimum:
@@ -230,6 +425,9 @@ def makejob(s,n):
         job['outputBases']={key:s['base'][key] for key in n.get('files',[])}
         job['refFiles']={s['plan']['refs'][k]['path']:s['refs'][k] for k in n.get('read',[])
                          if references.coordinates(s['plan']['refs'][k]) is None}
+        if job['refFiles']:
+            job['refPaths']={'ref:'+k:s['plan']['refs'][k]['path'] for k in n['read']
+                             if references.coordinates(s['plan']['refs'][k]) is None}
     if 'workspace' in n:
         job['artifacts']={k:s['done'][k]['files'] for k in n.get('needs',[])}
         job['workspace']=n['workspace']
@@ -249,10 +447,23 @@ def integrate(s,n,job,result,a):
     error,a['checks']=assertions(n,data)
     a['output']=digest([v,files])
     if error:
+        if len(paths)==1 and isinstance(v,str):a['singleText']=True
         s.setdefault('failed',{})[a['id']]=files
         a['error']=error;return
     s['done'][n['id']]=dict(value=v,files=files,sha=a['output'],input=a['input'],attempt=a['id'],v=s['v'])
     if result.get('message'):s['done'][n['id']]['summary']=result['message'][:4096]
+def output_drift(s, base, report_base=None):
+    """Use the same expected on-disk state in revision previews and commits."""
+    delivered=collect(s) if s['phase']=='delivered' else {}
+    changed=[k for k in base if k in s['base'] and base[k]!=delivered.get(k,s['base'][k])]
+    # The automatic report is also a delivery target, even if no node owns it.
+    if 'reportBase' in s and 'output.md' not in changed:
+        previous=s.get('report') if s['phase']=='delivered' else s['reportBase']
+        if report_base!=previous:
+            changed.append('output.md')
+    return changed
+
+
 def retain(s,p,refs,drifted=(),grants=None):
     old={n['id']:n for n in s['plan']['nodes']}
     drifted_set=set(drifted)
@@ -371,7 +582,7 @@ class Engine:
     def save(self,db,s):
         db.execute('insert or replace into runs values(?,?,?)',(s['id'],self.session,dump(s)))
     def public(self,s):
-        v={k:x for k,x in s.items() if k not in ['refs','base','active','deliveries','pending','versions','challenge','failed','retryApproved','reportBase']}
+        v={k:x for k,x in s.items() if k not in ['refs','base','baseIds','active','deliveries','pending','versions','challenge','failed','retryApproved','reportBase']}
         # Older attempts recorded the mount manifest as "consumed".
         v['attempts']=[dict(a,workspace=dict(a['workspace'],available=a['workspace']['consumed'],
                        reads=None,consumed=None,observation='legacy manifest only'))
@@ -381,7 +592,7 @@ class Engine:
                             nodeGrants=x.get('nodeGrants',{})) for x in s['versions']]
         if self.host and s['phase'] not in ('delivered','rolled_back'):
             v['integrationRequired']=True
-            v['integrationGap']=integration_gap(s['plan'])
+            v['integrationGap']=integration_gap(s['plan'],s.get('refs'))
         v['running']=list(s['active'])
         if s['plan'].get('hostTools'):
             v['hostRequests']=self.host_tools.pending(s)
@@ -413,34 +624,33 @@ class Engine:
         drifted=[]
         refs,base=snapshot(self.root,p)
         grants=node_catalog.bind(self.store,self.root,p)
-        if self.host:
-            need(not any(k.lower()=='output.md' and k!='output.md' or k.lower().startswith('output.md/') for k in base),'report_path')
-            s['reviewNode']=review_node(p)
-            s['reportBase']=current(clean(self.root,'output.md'))
-            s.pop('report',None)
+        if self.host:report_base=report_baseline(self.root,base)
         if s['v']:
             need(not s.get('pending'),'pending_delivery')
             guard_tests(s['plan'],p)
-            delivered=collect(s) if s['phase']=='delivered' else {}
-            drifted=[k for k in base if k in s['base'] and base[k]!=delivered.get(k,s['base'][k])]
+            drifted=output_drift(s,base,report_base if self.host else None)
             if drifted:
                 need(rebase is True,'conflict')
                 preview=True
             s['versions'].append(dict(v=s['v'],plan=s['plan'],revision=s['revision'],done=s['done'],
                                       nodeGrants=s.get('nodeGrants',{})))
+        if self.host:
+            s['reviewNode']=review_node(p)
+            s['reportBase']=report_base
+            s.pop('report',None)
         if any(n.get('provider') for n in p['nodes']):
             need(p.get('authorizeModels') is True,'model_authorization')
         
         kept=retain(s,p,refs,drifted,grants) if s['v'] else {}
         s['nodeGrants']=grants
-        decision=workspace.check_plan(self.store,p,decide(p,kept))
+        s['baseIds']={k:identity(clean(self.root,k)) for k in base}
+        if self.host:s['baseIds']['output.md']=identity(clean(self.root,'output.md'))
+        decision=plan_decision(self.store,p,kept)
         if s['v']:
             leases.revoke(s,list(s['active']),'superseded')
         s.update(v=s['v']+1,held=[],plan=p,decision=decision,refs=refs,base=base,done=kept,active={},checks=[],revision=None,error=None)
         s['retryApproved']={}
         s.pop('observation',None);s.pop('challenge',None)
-        if p.get('visibleRequired') and not p.get('visible'):
-            decision.update(block='visible_host_unavailable',recover='provide a visible panel test with file, button, watch, expected')
         s['phase']='blocked' if 'block' in decision else 'approval' if preview or grants or p.get('confirm') or p.get('authorizeModels') or p.get('authorizeWorkspace') else 'running'
         note(s,'plan',decision=decision,managerReason=p.get('managerReason'),phase=s['phase'],retained=list(kept),rebased=drifted,inputs=bindings(p,refs))
     def prepare(self,s,rollback):
@@ -448,7 +658,9 @@ class Engine:
         if rollback:
             need(s.get('deliveries'),'no_delivery')
             last=s['deliveries'][-1]
-            before,after=last['after'],last['before']
+            # Keep all outputs for drift detection, but undo only replacements.
+            before={k:v for k,v in last['after'].items() if v!=last['before'][k]}
+            after={k:last['before'][k] for k in before}
         else:
             need(s['phase']=='review' and s['revision']==review_revision(s,s['checks']),'review')
             self.checked(s)
@@ -460,30 +672,136 @@ class Engine:
                 need(s.get('report') and s['reviewNode']['status']=='done','report')
                 before={**before,'output.md':s['reportBase']}
                 after={**after,'output.md':s['report']}
-        for k in before:need(current(clean(self.root,k))==before[k],'conflict')
-        s['pending']=dict(before=before,after=after,rollback=rollback,v=s['v'])
+        ids=last.get('owned',{}) if rollback else s.get('baseIds',{})
+        p=dict(before=before,after=after,rollback=rollback,v=s['v'],beforeIds=ids)
+        for k,v in before.items():
+            f=clean(self.root,k)
+            if v!=after[k]:verify_target(f,p,k)
+            else:need(current(f)==v,'conflict')
+        if rollback:p['undone']=[]
+        else:p.update(applied=[],owned={})
+        self.ensure_receipt(p)
+        s['pending']=p
         s['phase']='applying'
+    def receipt(self,p):
+        token=p.get('receipt')
+        need(isinstance(token,str) and re.fullmatch('[a-f0-9]{32}',token),'receipt')
+        return self.store/('.delivery-'+token)
+    def ensure_receipt(self,p):
+        # Bind the journal to the ledger before the first filesystem change.
+        # Older pending deliveries only created it upon staging a replacement.
+        if 'receipt' not in p:
+            need('receiptId' not in p,'receipt')
+            p['receipt']=uid()
+            create=True
+        else:
+            path=self.receipt(p)
+            if 'receiptId' in p:return
+            create=not os.path.lexists(path)
+            need(not create or not p.get('applied'),'receipt')
+        path=self.receipt(p)
+        if create:
+            with path.open('xb') as record:info=os.fstat(record.fileno())
+        else:info=receipt_info(path,p)
+        p['receiptId']=[info.st_dev,info.st_ino]
     def apply(self,key):
         with self.tx() as db:
             s=self.get(db,key);p=s.get('pending')
             if not p:return self.public(s)
+            receipt=self.receipt(p)
             try:
-                for k,old in p['before'].items():
-                    need(current(clean(self.root,k)) in (old,p['after'][k]),'conflict')
-                for k,t in p['after'].items():
-                    f=clean(self.root,k);prev=current(f)
-                    need(prev in (t,p['before'][k]),'conflict')
-                    if prev!=t:write(f,t)
-                need(all(current(clean(self.root,k))==v for k,v in p['after'].items()),'delivery')
+                self.resume_writes(s)
+                if not p['rollback']:self.check_delivery(s,p)
+                def pending(k):
+                    if p['rollback'] and k in p['undone']:return False
+                    # check_delivery validates all recorded replacements on both passes.
+                    if not p['rollback'] and k in p['applied']:return False
+                    if p['before'][k]==p['after'][k]:
+                        # Older pending rollbacks also include untouched outputs.
+                        if not p['rollback']:need(current(clean(self.root,k))==p['after'][k],'conflict')
+                        return False
+                    f=clean(self.root,k)
+                    if p['rollback'] and current(f)==p['after'][k]:
+                        # Exit between the filesystem operation and its completion stamp.
+                        p['undone'].append(k)
+                        return False
+                    verify_target(f,p,k)
+                    return True
+                keys=[k for k in p['after'] if pending(k)]
+                for k in keys:
+                    f=clean(self.root,k)
+                    verify_target(f,p,k)
+                    token=_receipt.set((receipt,p,k,self.root))
+                    try:write(f,p['after'][k])
+                    finally:_receipt.reset(token)
+                    if p['rollback']:
+                        need(current(clean(self.root,k))==p['after'][k],'delivery')
+                        p['undone'].append(k)
+                if not p['rollback']:
+                    need(not any(pending(k) for k in p['after']),'delivery')
+                    self.check_delivery(s,p)
             except Exception as e:
                 s.update(phase='interrupted',error=str(e))
             else:
                 if p['rollback']:
                     if not p.get('partial'):s['deliveries'].pop()
-                else:s['deliveries'].append(p)
+                else:
+                    s['deliveries'].append({k:v for k,v in p.items() if k not in ('receipt','receiptId','beforeIds')})
                 s.update(phase='rolled_back' if p['rollback'] else 'delivered',pending=None,error=None)
             note(s,s['phase']);self.save(db,s)
-            return self.public(s)
+            result=self.public(s)
+        if not s['pending']:
+            with contextlib.suppress(OSError,Refusal):
+                receipt_info(receipt,p)
+                receipt.unlink()
+        return result
+    def resume_writes(self,s):
+        p=s['pending']
+        with open_receipt(self.receipt(p),p,'rb') as record:
+            stamps=set(record.read().decode('ascii').splitlines())
+        if p['rollback']:
+            done=p.setdefault('undone',[])
+            for k in p['after']:
+                if p['before'][k]==p['after'][k]:continue
+                if '-'+digest(k) in stamps and k not in done:done.append(k)
+                if p.get('partial') and 'beforeIds' not in p and k not in done:
+                    # Older partial rollbacks kept the forward receipt only.
+                    actual=identity(clean(self.root,k))
+                    if actual in stamps:p.setdefault('owned',{})[k]=actual
+            if 'beforeIds' not in p:p['beforeIds']=p.get('owned',{})
+            return
+        known=p.setdefault('applied',[])
+        owned=p.setdefault('owned',{})
+        for k,v in p['after'].items():
+            if p['before'][k]==v:continue
+            if k in owned:
+                need(owned[k] in stamps and k in known,'conflict')
+                continue
+            if not stamps:continue
+            # Unattempted paths need not even be accessible for partial undo.
+            # Replay the receipt with the byte count at staging. An in-place
+            # edit can change length without changing the file reference.
+            # check_delivery / verify_target still check live size and content.
+            try:
+                f=clean(self.root,k)
+                actual=identity(f,len(v.encode()) if isinstance(v,str) else None)
+            except (OSError,ValueError,Refusal):continue
+            if actual in stamps:
+                owned[k]=actual
+                if k not in known:known.append(k)
+        # An old path list alone is not evidence of a replacement.
+        need(all(k in owned for k in known),'conflict')
+    def check_delivery(self,s,p):
+        # A reference may be the file we just updated. Exempt only our exact
+        # replacement, never an edited file or an unrelated input.
+        own=set()
+        for k in p['applied']:
+            f=clean(self.root,k)
+            need(identity(f)==p['owned'][k] and current(f)==p['after'][k],'conflict')
+            own.add(f)
+        refs={k:spec for k,spec in s['plan'].get('refs',{}).items() if clean(self.root,spec['path']) not in own}
+        need(references.capture(self.root,refs,clean)=={k:s['refs'][k] for k in refs},'stale_input')
+        node_catalog.check(self.store,self.root,s)
     def checked(self,s):
         need(snapshot(self.root,s['plan'])[0]==s['refs'],'stale_input')
         node_catalog.check(self.store,self.root,s)
@@ -555,21 +873,26 @@ class Engine:
                     return dict(root=str(self.root),workspaceTools=workspace.catalog(self.store),
                         nodeCatalog=node_catalog.describe(self.store,self.root),**resources,
                         limits=dict(nodes=24,limit=4,bytes=192000,fullFiles=16,nodeReferences=16,workspaceCheckout=True,ranges=48,excerptJSON=48000,scanBytes=2000000),visibleBrowser=False,embeddedPanel='requires visible host')
+                drifted=[]
                 if 'plan' in arg:
-                    p=arg['plan'];refs,_=snapshot(self.root,p)
+                    p=arg['plan'];refs,base=snapshot(self.root,p)
                     grants=node_catalog.bind(self.store,self.root,p)
-                    if prior:guard_tests(prior['plan'],p)
-                    kept=retain(prior,p,refs,grants=grants) if prior else {}
+                    report=report_baseline(self.root,base) if self.host else None
+                    if prior:
+                        guard_tests(prior['plan'],p)
+                        drifted=output_drift(prior,base,report)
+                    kept=retain(prior,p,refs,drifted,grants) if prior else {}
                     trial=dict(prior or dict(v=0,attempts=[],usage=[],active={}))
-                    trial.update(plan=p,done=kept,v=trial['v']+1,draining={**trial.get('draining',{}),**trial['active']},active={})
+                    retiring={a['id']:a for a in trial['active'].values() if not a.get('manual') and a.get('hostPid')}
+                    trial.update(plan=p,done=kept,v=trial['v']+1,held=[],draining={**trial.get('draining',{}),**retiring},active={})
                 else:
                     trial=prior;p=prior['plan'];refs=prior['refs']
                     grants=prior.get('nodeGrants',{})
-                decision=workspace.check_plan(self.store,p,decide(p,trial['done']))
+                decision=plan_decision(self.store,p,trial['done'])
                 options=routing.advice(trial,resources)
                 return dict(decision=decision,outlook=routing.outlook(trial,decision,options),
                             inputs=bindings(p,refs),resources=resources,workspaceTools=workspace.catalog(self.store),
-                            routes=options,retained=list(trial['done']),nodeGrants=grants,
+                            routes=options,retained=list(trial['done']),outputDrift=drifted,nodeGrants=grants,
                             decisionRequest=routing.request(prior) if prior else None)
             if op in ['start','propose']:
                 s=dict(id=uid(),v=0,events=[],attempts=[],mail=[],usage=[],versions=[],deliveries=[],created=clock())
@@ -615,12 +938,19 @@ class Engine:
                 elif op=='rollback':
                     if s.get('pending'):
                         pen=s['pending'];need(not pen['rollback'],'pending_delivery')
-                        pen.update(before=pen['after'],after=pen['before'],rollback=True,partial=True)
+                        self.ensure_receipt(pen)
+                        self.resume_writes(s)
+                        keys=pen['applied']
+                        pen.update(before={k:pen['after'][k] for k in keys},
+                                   after={k:pen['before'][k] for k in keys},rollback=True,partial=True,
+                                   beforeIds=pen['owned'],undone=[])
                         s['phase']='applying'
                     else:
                         need(s['phase']=='delivered','phase')
                         self.prepare(s,True)
-                elif op=='recover' and s.get('pending'):s['phase']='applying'
+                elif op=='recover' and s.get('pending'):
+                    self.ensure_receipt(s['pending'])
+                    s['phase']='applying'
                 elif op in ('recover','resume','retry') and s['phase']=='blocked' and s['plan'].get('authorizeWorkspace'):
                     self.propose(s,s['plan'],True)
                 elif op=='approve':
@@ -639,14 +969,14 @@ class Engine:
                     if op in ('retry','resume','recover'):
                         s['retryApproved']=routing.retry_nodes(s,op)
                 note(s,op)
-            if s['phase']=='running' and (not s['active'] or all(a['owner']==self.owner for a in s['active'].values())):s['scheduler']=self.owner
+            if s['phase']=='running' and all(a['owner']==self.owner or a.get('manual') for a in s['active'].values()):s['scheduler']=self.owner
             self.save(db,s);result=self.public(s)
         # All revocations move launched leases into draining. Signal only after commit.
         if s.get('draining') and hasattr(self,'_cancel_lock'):
             with self._cancel_lock:
                 for ticket in s['draining']:
                     if ticket in self._cancels:self._cancels[ticket].set()
-        if s['phase']=='applying':return self.apply(s['id'])
+        if s['phase']=='applying' and op in ('merge','rollback','recover'):return self.apply(s['id'])
         if s['phase']=='running':self.pump(s['id'])
         return result
     def pump(self,key):
@@ -654,7 +984,7 @@ class Engine:
         with self.tx() as db:
             s=self.get(db,key)
             if s['phase']!='running':return
-            if s.get('active') and any(a.get('owner')!=self.owner for a in s['active'].values()):return
+            if any(a.get('owner')!=self.owner and not a.get('manual') for a in s['active'].values()):return
             if s.get('scheduler',self.owner)!=self.owner:return
             leases.reap(s,self.store)
             draining=list(s.get('draining',{}).values())
@@ -663,7 +993,8 @@ class Engine:
             if len(s['done'])==len(p['nodes']):final(s,mandatory=self.host is not None)
             else:
                 queue=available(p,c,set(s['done']),s['active'],s.get('held',[]),draining)
-                if not queue and not s['active'] and s.get('held'):s['phase']='held'
+                if not queue and not s['active'] and s.get('held'):
+                    if not draining or not available(p,c,set(s['done']),{},s['held']):s['phase']='held'
                 # Only admit this ready batch after all checks pass. Reservations
                 # on the private map are visible to subsequent price checks, but
                 # never to history, callbacks, retries or an unpaid worker.
@@ -697,7 +1028,8 @@ class Engine:
                         if not allowed:
                             s.update(phase='blocked',error='tool_unavailable')
                             note(s,'capability',recover='restore same tool and reapprove');break
-                    if sum(x['node']==i and x['v']==s['v'] and not x.get('notSent') and x.get('error')!='stale_input' for x in s['attempts'])>=3:
+                    if sum(x['node']==i and x['v']==s['v'] and not x.get('notSent') and x.get('error')!='stale_input'
+                           and not (x.get('manual') and x.get('error')=='held') for x in s['attempts'])>=3:
                         s.update(phase='blocked',error='retry_limit');break
                     a=dict(node=i,bindings=job.get('bindings',{}),upstream={k:{'attempt':s['done'][k]['attempt'],'digest':s['done'][k]['sha']} for k in n.get('needs',[])},definition=digest(original),manual='action' not in n and 'workspace' not in n and not n.get('provider'),provider=n.get('provider'),reserve=n.get('credits',0),id=uid(),v=s['v'],input=digest(job),role=role,start=clock(),owner=self.owner,hostPid=os.getpid(),hostBirth=self.birth)
                     if n.get('provider'):
@@ -757,9 +1089,8 @@ class Engine:
                     if n.get('provider') in ('codex','agent'):
                         remaining=None
                         if n['provider']=='agent' and s['plan'].get('budget') is not None:
-                            spent=totals(s)['reported']['credits'] or 0
-                            reserved=sum(x['reserve'] for x in [*other.values(),*s.get('draining',{}).values()])
-                            remaining=max(0.0,s['plan']['budget']-spent-reserved)
+                            remaining=reserve_agent(s,n['id'])
+                            self.save(db,s)
                         upstream={path:text for dep in ancestors(s['plan'],n['id']) for path,text in s['done'][dep]['files'].items()}
                 if n.get('provider') in ('codex','agent'):
                     with self.connection() as monitor:

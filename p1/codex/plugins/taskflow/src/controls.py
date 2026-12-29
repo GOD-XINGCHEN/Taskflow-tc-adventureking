@@ -31,6 +31,34 @@ def control(s,op,arg):
     else:
         need(i in held,'node_state');held.remove(i)
         if s['phase']=='held':s['phase']='running'
+def _single_text(s,n):
+    # A timeout can leave no output. Infer its shape from scoped inputs only.
+    def resolve(expr,shape_only=False):
+        if not isinstance(expr,dict) or 'op' not in expr:return expr
+        op=expr['op']
+        if op=='literal':return expr.get('value')
+        if op=='read':
+            key=expr['key']
+            if key in n.get('needs',[]):return s['done'][key]['value']
+            if isinstance(key,str) and key.startswith('ref:') and key[4:] in n.get('read',[]):
+                return s['refs'][key[4:]]
+            raise KeyError(key)
+        args=expr.get('args',[])
+        if not isinstance(args,list):raise TypeError('args')
+        if op=='wait':return resolve(args[1],shape_only)
+        if shape_only and op in ('concat','upper','encode'):return ''
+        if op=='get':return resolve(args[0])[resolve(args[1])]
+        # Only pure operations on resolved literals can reach the evaluator.
+        # Selected values and input data must never be interpreted as actions.
+        if op not in ('json','encode','upper','int','concat','add','mul','sub','div','contains','equal'):
+            raise ValueError(op)
+        from unit import run
+        result=run(dict(op=op,args=[dict(op='literal',value=resolve(a)) for a in args]),{})
+        # Nested encodes can double the number of escapes at every step.
+        if isinstance(result,str) and len(result)>1_000_000:raise ValueError('size')
+        return result
+    try:return isinstance(resolve(n.get('action'),shape_only=True),str)
+    except (LookupError,TypeError,ValueError,AttributeError,ArithmeticError,RecursionError):return False
 def recovery(engine,s,arg):
     i=arg['node'];action=arg['action']
     need(s['phase']=='repair','phase')
@@ -55,6 +83,8 @@ def recovery(engine,s,arg):
             edits={r['path']:r['content'] if 'content' in r else {'find':r['find'],'replace':r['replace']} for r in arg['files']}
         need(set(edits)==set(paths),'scope')
         value={k:amend(failed.get(k),v) for k,v in edits.items()} if paths else arg['value']
+        if len(paths)==1 and (rec.get('singleText') or (not failed and _single_text(s,n))):
+            value=value[paths[0]]
         target.update(who='manager',action=dict(op='literal',value=value))
         if target.get('checkout'):
             # Binary inputs are only legal on workspace checkouts.
@@ -77,7 +107,6 @@ def recovery(engine,s,arg):
             arg={**{k:v for k,v in current.items() if v is not None},**arg}
             for k in ('maxTurns','timeoutSeconds'):
                 if k in n or arg[k]!=current[k]:target[k]=arg[k]
-            if 'credits' in n:arg.setdefault('credits',n['credits'])
         elif n['provider']=='codex':
             need('model' in arg or 'effort' in arg or 'timeoutSeconds' in arg,'model')
             arg={**{k:rec[k] for k in ('model','effort') if rec.get(k)},**arg}
@@ -89,6 +118,13 @@ def recovery(engine,s,arg):
         for k in ('effort','fallbacks','routing','credits'):target.pop(k,None)
         target.update({k:arg[k] for k in ('model','effort','credits','fallbacks','routing') if k in arg})
         if n['provider']=='codex' and 'timeoutSeconds' in arg:target['timeoutSeconds']=arg['timeoutSeconds']
+        # A fallback's quote belongs to its exact model and effort.
+        choice=(target.get('model'),target.get('effort'))
+        if 'credits' not in target and (n['provider']=='agent' or
+                (n['provider']=='codex' and choice==(rec.get('model'),rec.get('effort')))):
+            price=next((c.get('credits') for c in [n,*n.get('fallbacks',[])]
+                        if (c.get('model'),c.get('effort'))==choice),None)
+            if price is not None:target['credits']=price
         need(can_afford(s,target),'budget')
     else:need(False,'operation')
     engine.propose(s,p,True)

@@ -125,26 +125,47 @@ def collect_outputs(sandbox_dir: Path, declared_files: list[str], baseline: dict
     from core import clean
     need(_safe(sandbox_dir), 'link')
     files, ignored = {}, []
+    declared = {}
     for key in declared_files:
         path = clean(sandbox_dir, key)
         need(path.is_file(), 'missing_outputs')
-        need(path.stat().st_nlink == 1, 'link')
-        need(path.stat().st_size <= LIMIT, 'size')
+        info = path.stat()
+        need(info.st_nlink == 1, 'link')
+        need(info.st_size <= LIMIT, 'size')
+        declared[key.casefold()] = info
         try:
             files[key] = path.read_bytes().decode('utf8')
         except UnicodeDecodeError:
             raise Refusal('encoding') from None
-    declared = {k.casefold() for k in files}
+    missing = {k: None for k in baseline if k not in files}
+    aliases = {k.casefold(): k for k in missing}
     for path in _scan(sandbox_dir):
         key = path.relative_to(sandbox_dir).as_posix()
-        if key.casefold() in declared:
+        missing.pop(key, None)
+        if key in files:
             continue
         stat = path.stat()
-        if (key not in baseline or stat.st_nlink != 1 or stat.st_size > LIMIT
-                or hashlib.sha256(path.read_bytes()).hexdigest() != baseline[key]):
+        # A different spelling can refer to the same file on case-insensitive volumes.
+        candidate = declared.get(key.casefold())
+        if candidate is not None and os.path.samestat(stat, candidate):
+            continue
+        original = key
+        if key not in baseline and stat.st_nlink == 1:
+            alias = aliases.get(key.casefold())
+            if alias in missing:
+                other = sandbox_dir / alias
+                try:
+                    if _safe(other) and os.path.samestat(stat, other.stat()):
+                        original = alias
+                        del missing[alias]
+                except OSError:
+                    pass
+        if (original not in baseline or stat.st_nlink != 1 or stat.st_size > LIMIT
+                or hashlib.sha256(path.read_bytes()).hexdigest() != baseline[original]):
             ignored.append(key)
             if len(ignored) == 64:
-                break
+                return files, ignored
+    ignored.extend(list(missing)[:64 - len(ignored)])
     return files, ignored
 
 
