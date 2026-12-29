@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 SRC = Path(__file__).resolve().parents[1] / 'p1/codex/plugins/taskflow/src'
 sys.path.insert(0, str(SRC))
@@ -160,6 +161,48 @@ class Migration(unittest.TestCase):
             migrate(self.store, self.project/'inside', apply=True)
         with self.assertRaisesRegex(ValueError,'overlap'):
             migrate(self.store, self.store, apply=True)
+
+    def test_target_locked_during_validation(self):
+        import migrate
+        self.execute('codex', self.store, 'old', self.project, self.deliver)
+        target = self.base/'target'
+        migrate.migrate(self.store, target, apply=True)
+        validate = migrate.idle_run
+        with closing(sqlite3.connect(target/'ledger.db', timeout=0)) as rival:
+            extra = dict(id='extra', plan={}, v=1, phase='stopped')
+            rival.execute('insert into runs values (?,?,?)', ('extra','other',json.dumps(extra)))
+            rival.commit()
+            observed = []
+            def check_lock(key, body):
+                if key == 'extra':
+                    with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                        rival.execute('begin immediate')
+                    observed.append(key)
+                return validate(key, body)
+            with patch.object(migrate, 'idle_run', side_effect=check_lock):
+                self.assertEqual(migrate.migrate(self.store, target, apply=True)['new'], 0)
+            self.assertEqual(observed, ['extra'])
+            rival.execute('begin immediate')
+
+    def test_unrelated_target_is_preserved(self):
+        from migrate import migrate
+        self.execute('codex', self.store, 'old', self.project, self.deliver)
+        target = self.base/'foreign'
+        target.mkdir()
+        ledger = target/'ledger.db'
+        ledger.touch()
+        (target/'unrelated').write_bytes(b'keep')
+        for apply in (False, True):
+            with self.assertRaisesRegex(ValueError, 'target_not_empty'):
+                migrate(self.store, target, apply=apply)
+        self.assertEqual(ledger.stat().st_size, 0)
+        with closing(sqlite3.connect(ledger)) as db:
+            db.execute('create table other(id)')
+        before = ledger.read_bytes()
+        for apply in (False, True):
+            with self.assertRaisesRegex(ValueError, 'target_not_taskflow'):
+                migrate(self.store, target, apply=apply)
+        self.assertEqual(ledger.read_bytes(), before)
 
 
 if __name__ == '__main__':

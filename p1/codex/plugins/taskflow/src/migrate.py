@@ -38,13 +38,23 @@ def separate(a, b):
 def connect(directory, write=False):
     uri = (directory/'ledger.db').as_uri() + ('?mode=rwc' if write else '?mode=ro')
     db = sqlite3.connect(uri, uri=True, timeout=5)
-    db.execute('pragma trusted_schema=off')
-    db.execute('begin immediate' if write else 'begin')
+    try:
+        db.execute('pragma trusted_schema=off')
+        db.execute('begin immediate' if write else 'begin')
+    except BaseException:
+        db.close()
+        raise
     return db
 
 
 def tables(db):
-    return {name for name, in db.execute("select name from sqlite_master where type='table'")}
+    try:
+        return {name for name, in db.execute("select name from sqlite_master where type='table'")}
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, 'sqlite_errorname', '') == 'SQLITE_READONLY_ROLLBACK':
+            raise ValueError('ledger_needs_recovery: reopen this ledger in its original host, '
+                             'then close the host and retry') from exc
+        raise
 
 
 def identity(host, session, root):
@@ -53,14 +63,55 @@ def identity(host, session, root):
     return digest([tid,str(root)]), digest(tid)
 
 
+def idle_run(key, body):
+    run = json.loads(body)
+    need(isinstance(run, dict) and run.get('id') == key and 'plan' in run and
+         'v' in run and isinstance(run.get('phase'), str), 'invalid_run')
+    need(not any(run.get(k) for k in ('pending','active','draining')) and
+         run['phase'] not in ('running','applying','interrupted'), 'workspace_busy')
+    return run
+
+
+def prepare_target(db, existing, apply):
+    if db is None:
+        return set()
+    schema = tables(db)
+    if apply and not existing and not schema:
+        # Leave a usable empty ledger if the first import is interrupted.
+        for sql in SCHEMA:
+            db.execute(sql)
+        db.commit()
+        # Match Engine's journal mode before any payload can spill to disk.
+        db.execute('pragma journal_mode=wal').fetchone()
+        db.execute('begin immediate')
+        schema = tables(db)
+    need('runs' in schema, 'target_not_taskflow')
+    # Recheck every owner under the same lock as the inserts. A successful
+    # preview grants no permission to write to a subsequently busy ledger.
+    for key, body in db.execute('select id,body from runs'):
+        idle_run(key, body)
+    if apply:
+        for sql in SCHEMA:
+            db.execute(sql)
+    return schema
+
+
 def migrate(source, target, *, apply=False, mapping=None):
     """Copy logical records from a consistent read snapshot, preserving run IDs."""
     src, dst = store_path(source), store_path(target)
     separate(src, dst)
     separate(dst, Path(__file__).resolve().parent.parent)
     need((src/'ledger.db').is_file(), 'source_missing')
-    existing = (dst/'ledger.db').exists()
-    need(existing or not dst.exists() or not any(dst.iterdir()), 'target_not_empty')
+    ledger = dst/'ledger.db'
+    existing = ledger.exists()
+    if existing and ledger.stat().st_size == 0:
+        # BEGIN IMMEDIATE can leave only the empty file and its journal if
+        # the first CREATE never committed. Do not adopt unrelated stores.
+        existing = False
+        need(all(p.name in ('ledger.db','ledger.db-journal') for p in dst.iterdir()),
+             'target_not_empty')
+    else:
+        need(existing or not dst.exists() or not any(dst.iterdir()), 'target_not_empty')
     bindings = {}
     with closing(connect(src)) as old:
         schema = tables(old)
@@ -90,10 +141,7 @@ def migrate(source, target, *, apply=False, mapping=None):
         rows = []
         positions = {}
         for key,owner,body in old.execute(query+' order by rowid',params):
-            run = json.loads(body)
-            need(run['id']==key and 'plan' in run and 'v' in run, 'invalid_run')
-            need(not any(run.get(k) for k in ('pending','active','draining')) and
-                 run['phase'] not in ('running','applying','interrupted'), 'workspace_busy')
+            run = idle_run(key, body)
             if mapping:
                 need(run['phase'] in CLOSED, 'finish_before_remap')
                 owner = new_owner
@@ -109,18 +157,14 @@ def migrate(source, target, *, apply=False, mapping=None):
     target_db = closing(connect(dst,apply)) if apply or existing else nullcontext()
     imported = 0
     with target_db as db:
-        schema = tables(db) if db else set()
-        need(not existing or 'runs' in schema, 'target_not_taskflow')
-        if apply:
-            for sql in SCHEMA:
-                db.execute(sql)
+        schema = prepare_target(db, existing, apply)
         for thread,root in bindings.items():
             prior = db.execute('select root from thread_roots where thread=?',(thread,)).fetchone() if 'thread_roots' in schema else None
             need(not prior or prior==(root,), 'binding_conflict')
             if apply and not prior:
                 db.execute('insert into thread_roots values (?,?)',(thread,root))
         for key,owner,body in rows:
-            prior = db.execute('select owner,body from runs where id=?',(key,)).fetchone() if existing else None
+            prior = db.execute('select owner,body from runs where id=?',(key,)).fetchone() if db else None
             need(not prior or prior==(owner,body), 'run_conflict')
             pos = db.execute('select v,sequence,position from panel_positions where run=?',(key,)).fetchone() if 'panel_positions' in schema else None
             need(not pos or pos==positions.get(key), 'position_conflict')
