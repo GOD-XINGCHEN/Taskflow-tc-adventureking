@@ -48,7 +48,8 @@ import sys,threading,tempfile,pathlib
 sys.path.insert(0,'p1/codex/plugins/taskflow/src')
 import agent_worker
 with tempfile.TemporaryDirectory() as temp:
- root=pathlib.Path(temp)/'root'
+ # Match Engine's canonical workspace and store when TMPDIR uses a symlink.
+ root=pathlib.Path(temp).resolve()/'root'
  root.mkdir()
  from concurrent.futures import ThreadPoolExecutor
  def run(i):
