@@ -270,7 +270,9 @@ class RealServerTests(unittest.TestCase):
                 if process.poll() is None:
                     process.kill()
         self.assertIsInstance(tools, list)
-        self.assertEqual(len(tools),26)
+        self.assertEqual(len(tools),28)
+        self.assertIn('taskflow_pm_reply',{t['name'] for t in tools})
+        self.assertIn('taskflow_pm_use',{t['name'] for t in tools})
         self.assertTrue(all(tool.get("name") for tool in tools))
 
 

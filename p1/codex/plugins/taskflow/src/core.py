@@ -5,6 +5,7 @@ from planner import need,Refusal,check,digest,dump,decide,available,amount,re
 from unit import run,execute
 from lifecycle import account,totals,route,can_afford,guard_tests,amend
 import agent_worker,attempt_sandbox,codex_worker,routing,provider,visible,controls,leases,workspace,references
+import node_catalog, node_plugins, host_tools
 from gates import trusted_test,validate_node,validate_plan
 
 HOME=Path(__file__).resolve().parent
@@ -218,6 +219,10 @@ def makejob(s,n):
     for k in n.get('needs',[]):data[k]=s['done'][k]['value']
     job=dict(data=data,action=n.get('action'),contract=s['plan'].get('contract',{}),
              mail=[m for m in s['mail'] if m['to']==n['id']])
+    if n['id'] in s.get('nodeGrants',{}):
+        job['nodeGrants']=s['nodeGrants'][n['id']]
+        job['hostTools']={k:v for k,v in s['plan'].get('hostTools',{}).items()
+                          if k in job['nodeGrants'].get('plugins',{})}
     # Preserve the input wire format when there is no supplied reference.
     if n.get('read'):
         job['bindings']=bindings(s['plan'],s['refs'],n['read'])
@@ -248,7 +253,7 @@ def integrate(s,n,job,result,a):
         a['error']=error;return
     s['done'][n['id']]=dict(value=v,files=files,sha=a['output'],input=a['input'],attempt=a['id'],v=s['v'])
     if result.get('message'):s['done'][n['id']]['summary']=result['message'][:4096]
-def retain(s,p,refs,drifted=()):
+def retain(s,p,refs,drifted=(),grants=None):
     old={n['id']:n for n in s['plan']['nodes']}
     drifted_set=set(drifted)
     kept={}
@@ -256,6 +261,7 @@ def retain(s,p,refs,drifted=()):
         for n in p['nodes']:
             i=n['id']
             if not drifted_set.isdisjoint(n.get('files',[])):continue
+            if (grants or {}).get(i)!=s.get('nodeGrants',{}).get(i):continue
             if digest(n)!=digest(old.get(i)) or i not in s['done'] or not set(n.get('needs',[]))<=kept.keys():continue
             if digest(p.get('contract'))!=digest(s['plan'].get('contract')):continue
             if s['done'][i]['sha']!=digest([s['done'][i]['value'],s['done'][i]['files']]):continue
@@ -313,6 +319,7 @@ class Engine:
     host=None  # Embedded simulations may omit the host constructor.
     def __init__(self,root,store,session,*,host=None):
         self.host=host
+        self.host_tools=host_tools.Mailbox()
         self.root=Path(root).resolve(strict=True)
         self.store=Path(store).resolve()
         if os.environ.get('TF_TEST_ROOT'):
@@ -370,11 +377,14 @@ class Engine:
                        reads=None,consumed=None,observation='legacy manifest only'))
                        if isinstance(a.get('workspace',{}).get('consumed'),dict) and 'available' not in a['workspace']
                        else a for a in s['attempts']]
-        v['versions']=[dict(v=x['v'],revision=x['revision'],plan=digest(x['plan'])) for x in s['versions']]
+        v['versions']=[dict(v=x['v'],revision=x['revision'],plan=digest(x['plan']),
+                            nodeGrants=x.get('nodeGrants',{})) for x in s['versions']]
         if self.host and s['phase'] not in ('delivered','rolled_back'):
             v['integrationRequired']=True
             v['integrationGap']=integration_gap(s['plan'])
         v['running']=list(s['active'])
+        if s['plan'].get('hostTools'):
+            v['hostRequests']=self.host_tools.pending(s)
         v['meter']=totals(s)
         v['decisionRequest']=routing.request(s)
         v['draining']=[dict(node=a['node'],attempt=k,pid=a.get('workerPid')) for k,a in s.get('draining',{}).items()]
@@ -402,6 +412,7 @@ class Engine:
     def propose(self,s,p,preview,*,rebase=False):
         drifted=[]
         refs,base=snapshot(self.root,p)
+        grants=node_catalog.bind(self.store,self.root,p)
         if self.host:
             need(not any(k.lower()=='output.md' and k!='output.md' or k.lower().startswith('output.md/') for k in base),'report_path')
             s['reviewNode']=review_node(p)
@@ -415,11 +426,13 @@ class Engine:
             if drifted:
                 need(rebase is True,'conflict')
                 preview=True
-            s['versions'].append(dict(v=s['v'],plan=s['plan'],revision=s['revision'],done=s['done']))
+            s['versions'].append(dict(v=s['v'],plan=s['plan'],revision=s['revision'],done=s['done'],
+                                      nodeGrants=s.get('nodeGrants',{})))
         if any(n.get('provider') for n in p['nodes']):
             need(p.get('authorizeModels') is True,'model_authorization')
         
-        kept=retain(s,p,refs,drifted) if s['v'] else {}
+        kept=retain(s,p,refs,drifted,grants) if s['v'] else {}
+        s['nodeGrants']=grants
         decision=workspace.check_plan(self.store,p,decide(p,kept))
         if s['v']:
             leases.revoke(s,list(s['active']),'superseded')
@@ -428,7 +441,7 @@ class Engine:
         s.pop('observation',None);s.pop('challenge',None)
         if p.get('visibleRequired') and not p.get('visible'):
             decision.update(block='visible_host_unavailable',recover='provide a visible panel test with file, button, watch, expected')
-        s['phase']='blocked' if 'block' in decision else 'approval' if preview or p.get('confirm') or p.get('authorizeModels') or p.get('authorizeWorkspace') else 'running'
+        s['phase']='blocked' if 'block' in decision else 'approval' if preview or grants or p.get('confirm') or p.get('authorizeModels') or p.get('authorizeWorkspace') else 'running'
         note(s,'plan',decision=decision,managerReason=p.get('managerReason'),phase=s['phase'],retained=list(kept),rebased=drifted,inputs=bindings(p,refs))
     def prepare(self,s,rollback):
         need(not s.get('pending'),'pending_delivery')
@@ -438,7 +451,7 @@ class Engine:
             before,after=last['after'],last['before']
         else:
             need(s['phase']=='review' and s['revision']==review_revision(s,s['checks']),'review')
-            need(snapshot(self.root,s['plan'])[0]==s['refs'],'stale_input')
+            self.checked(s)
             before,after=s['base'],collect(s)
             need(set(before)==set(after),'incomplete')
             approved=s['revision'];final(s,mandatory=self.host is not None)
@@ -473,9 +486,12 @@ class Engine:
             return self.public(s)
     def checked(self,s):
         need(snapshot(self.root,s['plan'])[0]==s['refs'],'stale_input')
+        node_catalog.check(self.store,self.root,s)
     def commit(self,s,arg):
         i=arg['node'];a=s['active'].get(i)
         need(a and a.get('manual') and a['id']==arg['attempt'] and s['phase']=='running','stale_attempt')
+        need(not a.get('pluginBusy'),'plugin_busy')
+        if s.get('nodeGrants'):node_catalog.check(self.store,self.root,s)
         n=next(n for n in s['plan']['nodes'] if n['id']==i)
         job=makejob(s,n)
         need(digest(job)==a['input'],'stale_input')
@@ -493,6 +509,7 @@ class Engine:
         del s['active'][i]
         if record.get('error'):s.update(phase='repair',error=record['error'])
     def call(self,op,arg):
+        if op=='use':return node_plugins.manager(self,arg)
         if op in ('recover','delivery') and 'run' in arg:
             arg=dict(arg,id=arg['run'])
             if 'version' in arg:arg['v']=arg['version']
@@ -506,7 +523,7 @@ class Engine:
             if arg.get('confirm'):plan['confirm']=True
             if 'files' in arg:
                 need(not set(arg['files'])-{k for n in plan['nodes'] for k in n.get('files',[])},'file_scope')
-        transaction=self.ro if op in ('history','status','context','view_load') else self.tx
+        transaction=self.ro if op in ('history','status','context','view_load','reply') else self.tx
         with transaction() as db:
             self.check_binding(db)
             if op=='history' and 'id' not in arg:
@@ -535,21 +552,24 @@ class Engine:
                     need(type(arg.get('v')) is int and arg['v']==prior['v'],'stale')
                 resources=routing.facts(db,self.session,prior)
                 if 'plan' not in arg and prior is None:
-                    return dict(root=str(self.root),workspaceTools=workspace.catalog(self.store),**resources,
+                    return dict(root=str(self.root),workspaceTools=workspace.catalog(self.store),
+                        nodeCatalog=node_catalog.describe(self.store,self.root),**resources,
                         limits=dict(nodes=24,limit=4,bytes=192000,fullFiles=16,nodeReferences=16,workspaceCheckout=True,ranges=48,excerptJSON=48000,scanBytes=2000000),visibleBrowser=False,embeddedPanel='requires visible host')
                 if 'plan' in arg:
                     p=arg['plan'];refs,_=snapshot(self.root,p)
+                    grants=node_catalog.bind(self.store,self.root,p)
                     if prior:guard_tests(prior['plan'],p)
-                    kept=retain(prior,p,refs) if prior else {}
+                    kept=retain(prior,p,refs,grants=grants) if prior else {}
                     trial=dict(prior or dict(v=0,attempts=[],usage=[],active={}))
                     trial.update(plan=p,done=kept,v=trial['v']+1,draining={**trial.get('draining',{}),**trial['active']},active={})
                 else:
                     trial=prior;p=prior['plan'];refs=prior['refs']
+                    grants=prior.get('nodeGrants',{})
                 decision=workspace.check_plan(self.store,p,decide(p,trial['done']))
                 options=routing.advice(trial,resources)
                 return dict(decision=decision,outlook=routing.outlook(trial,decision,options),
                             inputs=bindings(p,refs),resources=resources,workspaceTools=workspace.catalog(self.store),
-                            routes=options,retained=list(trial['done']),
+                            routes=options,retained=list(trial['done']),nodeGrants=grants,
                             decisionRequest=routing.request(prior) if prior else None)
             if op in ['start','propose']:
                 s=dict(id=uid(),v=0,events=[],attempts=[],mail=[],usage=[],versions=[],deliveries=[],created=clock())
@@ -559,9 +579,12 @@ class Engine:
                 if op in ('status','history','delivery'):
                     result=self.public(s)
                     if arg.get('compact'):
-                        return {k:result[k] for k in ('id','v','phase','error','progress','meter','awaiting','revision','running','refresh','draining','decisionRequest')}
+                        return {k:result[k] for k in ('id','v','phase','error','progress','meter','awaiting','revision','running','refresh','draining','decisionRequest','hostRequests') if k in result}
                     return result
                 need(type(arg.get('v')) is int and arg.get('v')==s['v'],'stale')
+                if op=='reply':
+                    node_catalog.check(self.store,self.root,s)
+                    return self.host_tools.reply(s,arg)
                 if op in ('view_load','view_save'):
                     return visible.view(db,s,op,arg)
                 if op in ('prepare_view','observe_view'):
@@ -709,7 +732,12 @@ class Engine:
         timer=threading.Timer(.12,again);timer.daemon=True;timer.start()
     def launch(self,key,n,a,job):
         revoked=False
+        original=job
+        access=None
         try:
+            if 'nodeGrants' in job:
+                access=node_plugins.Access(self,key,n,a['id'],job['nodeGrants'],job['hostTools'],a['v'])
+                job=access.prepare(job)
             if n.get('provider') or a['role']=='manager':
                 with self.tx() as db:
                     s=self.get(db,key)
@@ -720,7 +748,9 @@ class Engine:
                         trial=dict(s,active=other,attempts=[x for x in s['attempts'] if x['id']!=a['id']])
                         if s['phase']!='running' or not can_afford(trial,n):
                             del s['active'][n['id']]
-                            next(x for x in s['attempts'] if x['id']==a['id']).update(notSent=True,revoked=clock(),end=clock())
+                            withdrawn=next(x for x in s['attempts'] if x['id']==a['id'])
+                            withdrawn.update(notSent=True,revoked=clock(),end=clock())
+                            if access:withdrawn['pluginCalls']=access.audit
                             if s['phase']=='running':s.update(phase='budget',error='budget_or_usage_missing')
                             note(s,'withdrawn_before_request',node=n['id'],ticket=a['id'],reason=s['phase'])
                             self.save(db,s);return
@@ -748,9 +778,9 @@ class Engine:
                                     if info.get('workerBirth') is not None:us['active'][n['id']]['workerBirth']=info['workerBirth']
                                     self.save(udb,us)
                             if n['provider']=='agent':
-                                result=agent_worker.run_agent_task(*args,budget_limit=remaining,on_update=report)
+                                result=agent_worker.run_agent_task(*args,budget_limit=remaining,on_update=report,access=access)
                             else:
-                                result=codex_worker.run_codex_task(*args,on_update=report)
+                                result=codex_worker.run_codex_task(*args,on_update=report,access=access)
                         finally:
                             with self._cancel_lock:self._cancels.pop(a['id'],None)
                 else:result=provider.request(job,n) if n.get('provider') else execute(job)
@@ -786,11 +816,18 @@ class Engine:
                 need(proc.returncode==0,'process')
         except Exception as e:
             result=dict(error=str(e)[:150])
-            if revoked and n.get('provider'):result['notSent']=True
-        self.finish(key,n,a,job,result)
-    def finish(self,key,n,a,job,result):
+            if (revoked or ('nodeGrants' in original and job is original)) and n.get('provider'):
+                result['notSent']=True
+        finally:
+            if access:access.close()
+        if access:
+            result['pluginCalls']=access.audit
+        self.finish(key,n,a,original,result,prepared=job if access else None)
+    def finish(self,key,n,a,job,result,prepared=None):
         with self.tx() as db:
             s=self.get(db,key);i=n['id']
+            if result.get('pluginCalls'):
+                next(x for x in s['attempts'] if x['id']==a['id'])['pluginCalls']=result['pluginCalls']
             if 'workerMeta' in result:
                 next(x for x in s['attempts'] if x['id']==a['id'])['workerMeta']=result['workerMeta']
             if result.get('usage'):
@@ -819,7 +856,10 @@ class Engine:
             if result.get('message'):s['mail'].append(dict(id=len(s['mail'])+1,sender=i,to='manager',text=result['message'],at=clock(),v=s['v']))
             try:
                 need(digest(job)==record['input'],'stale_input')
-                integrate(s,n,job,result,record)
+                if 'nodeGrants' in job:
+                    node_catalog.selected(self.store,self.root,job['nodeGrants'],job['hostTools'])
+                # Check the original lease above, but test the same inputs the worker saw.
+                integrate(s,n,prepared if prepared is not None else job,result,record)
             except Exception as e:record['error']=str(e)
             if 'error' in record:
                 error=record['error']

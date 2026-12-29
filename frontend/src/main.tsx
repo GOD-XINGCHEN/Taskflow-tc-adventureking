@@ -868,6 +868,14 @@ function Board({s,w,error,warn,refresh,cancel,loading,sessionModel,nativeUsage}:
  <div className="scroll" ref={scroll} key={tab+n.id} onScroll={e=>detail&&persist({scroll:Math.max(0,e.currentTarget.scrollTop)})}>
  {tab==='任务'&&<>
  {t.error&&<p className="err">{String(t.error)}</p>}<Reader text={n.task||'任务由执行定义指定'}/>
+ {s.nodeGrants?.[n.id]&&<section aria-label="节点能力">
+   <h3>本节点可用</h3>
+   {!!n.skills?.length&&<p>技能 · {n.skills.join('、')}</p>}
+   {!!n.plugins?.length&&<p>按需调用 · {n.plugins.join('、')}</p>}
+   {!!n.pluginCalls?.length&&<p>固定调用 · {n.pluginCalls.map((c:any)=>c.plugin+' → '+c.id).join('、')}</p>}
+   {s.attempts.filter(a=>a.node===n.id&&a.v===s.v).flatMap(a=>a.pluginCalls||[]).map((c,i)=>
+     <p className={c.ok?'':'err'} key={i}>{c.plugin} · {c.ok?'已返回 '+c.bytes+' 字节':'调用失败'}</p>)}
+ </section>}
  {(n.provider==='codex'||n.provider==='agent'||t.workerMeta)&&<WorkerSummary n={n} t={t} now={now}/>}
  <h3 style={{color:'#3979ed'}}>前置任务 → {n.id}</h3>{n.needs.length?n.needs.map(k=><button key={k} className="link" onClick={()=>choose(k)}>{k} · {progress(ns.find(x=>x.id===k)!,rows)}</button>):<small>无前置依赖</small>}
  <h3 style={{color:'#b853d5'}}>{n.id} → 下游任务</h3>{ns.filter(x=>x.needs.includes(n.id)).map(x=><button key={x.id} className="link" onClick={()=>choose(x.id)}>{x.id} · {taskTitle(x)}</button>)}
@@ -892,6 +900,7 @@ function Board({s,w,error,warn,refresh,cancel,loading,sessionModel,nativeUsage}:
  {dialog.phase!==phase&&<p className="err">运行已变化，请重新核对。</p>}
  {dialog.op==='revise'?<p>撤销旧版在途执行，保留有效结果。新图需要重新批准。</p>:dialog.op==='propose'?<p>只提交提案，等待批准。</p>:<>
  {p.authorizeModels&&<p className="err">允许模型调用，可能产生实际费用。</p>}
+ {p.authorizePlugins&&<p className="err">此计划允许节点读取指定技能或运行本机插件。请核对节点、工具和输入。回滚文件不会撤销插件的外部操作。</p>}
  {p.authorizeWorkspace&&<p>工作区节点将运行已授权的本地工具。</p>}</>}
  {['merge','rollback','recover'].includes(dialog.op)&&<p>请核对目标文件、在途任务与当前版本。</p>}
   {dialog.op==='merge'&&s.report?<><p>将写入项目根目录 output.md。已有同名报告会被替换，可回滚。</p><Reader text={s.report}/></>:<Facts value={dialog.args.plan||s.plan}/>}

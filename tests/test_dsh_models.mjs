@@ -12,11 +12,18 @@ const llm={
    if(!created.has(o.sessionId))created.set(o.sessionId,{calls:[]})
    created.get(o.sessionId).calls.push(o.provider)
    const second=o.messages.length>1
+   const granted=o.tools.find(t=>t.name==='tf_greet')
+   if(granted){
+     assert.match(o.messages[0].content[0].text,/SKILL-GUIDANCE/)
+     assert.ok(granted.parameters.properties.value)
+     assert.ok(!o.tools.some(t=>t.name==='tf_other'))
+     if(second)assert.match(o.messages[2].content[0].text,/echo-dsh/)
+   }
    if(second){
      assert.equal(o.messages[1].source.replayState.token,'signature')
      assert.equal(o.messages[2].toolCallId,'x')
    }
-   yield {type:'block-end',index:0,block:{type:'tool-call',id:'x',name:second?'finish':'list_files',arguments:second?'{"summary":"done"}':'{}'}}
+   yield {type:'block-end',index:0,block:{type:'tool-call',id:'x',name:second?'finish':granted?'tf_greet':'list_files',arguments:second?'{"summary":"done"}':granted?'{"value":"dsh"}':'{}'}}
    yield {type:'usage',usage:{inputTokens:10,outputTokens:5}}
    yield {type:'finish',reason:{kind:'tool-calls'},replayState:{token:'signature'}}
  }
@@ -52,6 +59,34 @@ with tempfile.TemporaryDirectory() as temp:
 `],{env:{...process.env,...b.env}})
  assert.equal(created.size,3)
  assert.deepEqual([...created.values()].map(s=>s.calls.join('')).sort(),['aa','bb','bb'])
+ await promisify(execFile)(process.env.TASKFLOW_PYTHON||(process.platform==='win32'?'python.exe':'python3'),['-B','-I','-c',`
+import sys,json,time,tempfile
+from pathlib import Path
+sys.path.insert(0,'tests')
+from test_node_plugins import Engine,spec,REGISTRY,check
+with tempfile.TemporaryDirectory() as tmp:
+    folder=Path(tmp).resolve()
+    project=folder/'project'
+    project.mkdir()
+    e=Engine(project,folder/'store','dsh/demo',host='dsh')
+    skill=folder/'SKILL.md'
+    skill.write_text('SKILL-GUIDANCE')
+    (e.store/REGISTRY).write_text(json.dumps(dict(skills=dict(style=str(skill)),plugins=dict(greet=spec(),other=spec()))))
+    node=dict(id='x',who='worker',provider='agent',task='Use your registered tool.',seconds=3,
+              model='a/same',plugins=['greet'],skills=['style'])
+    plan=dict(nodes=[node],authorizePlugins=True,authorizeModels=True,**check('x','done'))
+    s=e.call('start',dict(plan=plan))
+    assert s['phase']=='approval'
+    ref=dict(id=s['id'],v=s['v'])
+    e.call('approve',ref)
+    state=e.call('delivery',dict(ref,seconds=12))
+    assert state['phase']=='review',(state['phase'],state['error'])
+    assert state['attempts'][0]['pluginCalls'][0]['ok']
+    assert state['attempts'][0]['threadId']
+    assert 'SKILL-GUIDANCE' not in json.dumps(state)
+`],{env:{...process.env,...b.env},timeout:25000})
+ assert.equal(created.size,4)
+ console.log('PASS DSH bridge, skill guidance, per-node MCP grant and tool result replay')
  const post=async data=>fetch(url,{method:'POST',headers:{authorization:'Bearer '+b.env.TF_AGENT_API_KEY},body:JSON.stringify(data)})
  const {threadId}=await (await post({model:'a/same',op:'open',node:'x',task:'cancel'})).json()
  assert.equal((await post({model:'b/same',threadId,step:1})).status,409)

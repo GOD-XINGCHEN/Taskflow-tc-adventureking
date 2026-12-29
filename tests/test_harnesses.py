@@ -24,6 +24,19 @@ def config(path):
     return json.loads(path.read_bytes())
 
 
+class ManagerGuidance(unittest.TestCase):
+    def test_node_capabilities_in_all_manager_prompts(self):
+        for path in ('p1/codex/plugins/taskflow/skills/taskflow/SKILL.md',
+                     'windows/pack/codex/skills/taskflow-rewrite/SKILL.md',
+                     'harnesses/SKILL.md'):
+            with self.subTest(path=path):
+                text = (ROOT/path).read_text(encoding='utf8')
+                for field in ('nodeCatalog','plan.authorizePlugins=true','模型或额度许可不包含插件许可',
+                              'pluginCalls','taskflow_pm_use','plan.hostTools','hostRequests',
+                              'taskflow_pm_reply','decline=true'):
+                    self.assertIn(field,text)
+
+
 def command(folder, host, legacy=False):
     if host=='opencode':
         value = config(folder/('opencode-v1.json' if legacy else 'opencode.json'))['mcp']
@@ -145,7 +158,10 @@ class Harness(unittest.TestCase):
             with self.subTest(host=host), self.open(host) as peer:
                 tools = {t['name']:t for t in peer.rpc('tools/list')['tools']}
                 self.assertNotIn('taskflow_bind_workspace',tools)
-                self.assertEqual(len(tools),25)
+                self.assertEqual(len(tools),27)
+                self.assertIn('taskflow_pm_reply',tools)
+                self.assertIn('taskflow_pm_use',tools)
+                self.assertIn('authorizePlugins',tools['taskflow_pm_propose']['inputSchema']['properties']['plan']['properties'])
                 self.assertIn(MODEL_PROMPT,tools['taskflow_pm_propose']['description'])
                 context = peer.call('pm_context')
                 self.assertEqual(context['host'],host)
@@ -178,6 +194,54 @@ class Harness(unittest.TestCase):
                 self.assertEqual(peer.call('open')['entries'][0]['id'],row['id'])
                 peer.call('rollback',**ref)
                 self.assertEqual(list(self.project.iterdir()),[])
+
+    def test_packaged_node_access(self):
+        """Exercise the generated server and a real local plugin under each launcher."""
+        skill = self.base/'local guide.md'
+        skill.write_text('Use the offline dictionary.','utf8')
+        local = dict(command=sys.executable, args=['-I','-B',str(ROOT/'tests/fixtures/echo_plugin.py')],
+                     tool='echo')
+        host_spec = dict(tool='existing_clock',description='Read host date',inputSchema={'type':'object'})
+        for host in HARNESSES:
+            with self.subTest(host=host):
+                store = self.base/('catalog '+host)
+                store.mkdir()
+                (store/'node-plugins.json').write_text(json.dumps(
+                    dict(skills=dict(guide=str(skill)),plugins=dict(dictionary=local))),'utf8')
+                with self.open(host,'--store',str(store)) as peer:
+                    available = peer.call('pm_context')['nodeCatalog']
+                    self.assertEqual(set(available['plugins']),{'dictionary'})
+                    self.assertEqual(set(available['skills']),{'guide'})
+                    lookup = dict(id='lookup',who='worker',seconds=1,skills=['guide'],
+                        pluginCalls=[dict(id='word',plugin='dictionary',arguments=dict(value=host))],
+                        action=dict(op='read',key='plugin:word'),required=['instructions'],
+                        tests=[dict(id='instructions',checks=[dict(expr=dict(op='contains',args=[
+                            dict(op='read',key='skill:guide'),'offline dictionary']),expected=True)])])
+                    clock = dict(id='date',who='worker',seconds=1,needs=['lookup'],
+                        pluginCalls=[dict(id='date',plugin='clock',arguments={})],
+                        action=dict(op='read',key='plugin:date'))
+                    checks = [dict(expr=dict(op='read',key=k),expected=v)
+                              for k,v in [('lookup','echo-'+host),('date','simulated-date')]]
+                    plan = dict(authorizePlugins=True,hostTools=dict(clock=host_spec),
+                                nodes=[lookup,clock],required=['results'],tests=[dict(id='results',checks=checks)])
+                    row = peer.call('pm_start',plan=plan)
+                    self.assertEqual(row['phase'],'approval')
+                    self.assertEqual(set(row['nodeGrants']['date']),{'plugins'})
+                    self.assertEqual(set(row['nodeGrants']['date']['plugins']),{'clock'})
+                    ref = dict(id=row['id'],v=row['v'])
+                    peer.call('approve',**ref)
+                    pending = peer.call('delivery',seconds=10,**ref)
+                    request, = pending['hostRequests']
+                    self.assertEqual((request['node'],request['tool'],request.pop('arguments')),
+                                     ('date','existing_clock',{}))
+                    peer.call('pm_reply',**request,text='simulated-date')
+                    latest = peer.call('delivery',seconds=10,**ref)
+                    self.assertEqual(latest['phase'],'review',latest.get('error'))
+                    self.assertEqual([c['ok'] for c in latest['checks']],[True,True])
+                    peer.call('merge',revision=latest['revision'],**ref)
+                    self.assertEqual((self.project/'output.md').read_bytes(),latest['report'].encode())
+                    peer.call('rollback',**ref)
+                    self.assertFalse((self.project/'output.md').exists())
 
     def test_isolation(self):
         common = ['--store',str(self.base/'shared')]

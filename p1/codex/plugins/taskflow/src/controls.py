@@ -11,6 +11,8 @@ def wait_for(engine,arg):
             engine.check_binding(db)
             s=engine.get(db,arg['id'])
             if 'v' in arg:need(type(arg['v'])==int and arg['v']==s['v'],'stale')
+            if s['plan'].get('hostTools') and engine.host_tools.pending(s):
+                return engine.public(s)
             if s['phase']!='running' or s.get('held') or any(x['manual'] for x in s['active'].values()) or time.monotonic()>=until:
                 return engine.public(s)
         time.sleep(min(.15,max(0,until-time.monotonic())))
@@ -57,7 +59,11 @@ def recovery(engine,s,arg):
         if target.get('checkout'):
             # Binary inputs are only legal on workspace checkouts.
             target['read']=[k for k in target['read'] if not p['refs'][k].get('asset')]
-        for k in ('provider','model','effort','credits','fallbacks','routing','timeoutSeconds','maxTurns','workspace','checkout'):target.pop(k,None)
+        for k in ('provider','model','effort','credits','fallbacks','routing','timeoutSeconds','maxTurns','workspace','checkout','skills','plugins','pluginCalls'):target.pop(k,None)
+        if p.get('hostTools'):
+            referenced={name for row in p['nodes'] for name in row.get('plugins',[])}
+            referenced.update(c['plugin'] for row in p['nodes'] for c in row.get('pluginCalls',[]))
+            p['hostTools']={k:v for k,v in p['hostTools'].items() if k in referenced}
         if 'workspace' in target.get('tools',[]):
             target['tools']=[t for t in target['tools'] if t!='workspace']
             if not target['tools']:target.pop('tools')

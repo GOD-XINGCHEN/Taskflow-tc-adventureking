@@ -55,6 +55,7 @@ async function reviewPlan(ctx,entry,run,preferred){
  return unavailable('两次审查均为空、超时或格式无效')
 }
 async function advance(ctx,entry,run,args,preferred){
+ if(Object.keys(run.nodeGrants??{}).length)return JSON.stringify({...run,autoReview:{decision:'manual',reason:'node_plugins'}})
  if(run.phase!=='approval'||args.preview===true||args.execution==='preview'||args.confirm===true||run.plan?.confirm===true)return JSON.stringify(run)
  const review=await reviewPlan(ctx,entry,run,preferred).catch(()=>({decision:'unavailable',source:'reviewer',reason:'审查服务不可用'}))
  const ref={id:run.id,v:run.v}
@@ -257,7 +258,9 @@ export function apply(ctx){
     // Preserve the shared consent instruction when overriding the host-facing descriptions.
     const consent=['taskflow_pm_context','taskflow_pm_start','taskflow_pm_propose'].includes(t.name)
        ?t.description.split('\n',1)[0]+'\n':''
-    ctx.tools.register({name:t.name,description:consent+(descriptions[t.name]??t.description)+gate,parameters,host:'independent',timeoutMs:t.name==='taskflow_delivery'?495000:65000,
+    const plugins=['taskflow_pm_context','taskflow_pm_start','taskflow_pm_propose','taskflow_revise'].includes(t.name)
+       ?' 先检查 nodeCatalog，再按节点分配 skills、plugins 或 pluginCalls。宿主工具用 plan.hostTools 声明，经理核对 status.hostRequests 后通过 taskflow_pm_reply 回传。需用户单独许可 plan.authorizePlugins=true 和批准当前版本。模型授权不包含插件授权。':''
+    ctx.tools.register({name:t.name,description:consent+(descriptions[t.name]??t.description)+gate+plugins,parameters,host:'independent',timeoutMs:t.name==='taskflow_delivery'?495000:65000,
        output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
        async execute(args,exec){
           const s=exec.agent?.session

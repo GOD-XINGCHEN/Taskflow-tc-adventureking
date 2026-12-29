@@ -7,11 +7,26 @@ VERSION='1.1.6'
 MODEL_PROMPT=('每个新任务开始时，先查 taskflow_pm_context，在首次定案前主动询问一次模型授权。'
               '说清可用模型、建议并发数和可能消耗额度，询问“本次允许使用这些模型节点并发开发吗？”'
               '本任务已明确授权或拒绝时不重复问。用户明确授权整个当前会话时，在该范围内直接执行，单次授权只限本任务。新会话重新询问，未获明确同意不得启用模型节点。')
-ops='open panel context propose start approve status history delivery revise merge reject retry recover rollback pause resume commit send usage concern resolve hold release stop'.split()
+ops='open panel context propose start approve status history delivery revise merge reject retry recover rollback pause resume commit send usage concern resolve hold release stop use reply'.split()
+PLUGIN_HINT=('空参 context 的 nodeCatalog 仅列出本机已登记能力。按需为各节点单独选择 skills 别名。'
+             '多轮 agent、codex 和手动经理节点用 plugins 指定可调用工具，单轮或计算节点用 pluginCalls 指定固定调用。'
+             '告知用户技能、工具和输入范围，用户同意后才可设置 plan.authorizePlugins=true 并批准当前版本。'
+             '模型授权不包含插件授权。宿主已有的工具可声明 plan.hostTools，经理按 status.hostRequests 核对并调用后用 taskflow_pm_reply 回复。禁止自行下载、扩大权限或把口令写入计划。')
 URI='ui://taskflow-rewrite/graph.html'
 RESOURCE=dict(uri=URI,name='任务拓扑',mimeType='text/html;profile=mcp-app')
-def name(op):return 'taskflow_'+('pm_' if op in ('context','propose','start','commit','recover') else '')+op
+def name(op):return 'taskflow_'+('pm_' if op in ('context','propose','start','commit','recover','use','reply') else '')+op
 def tool(k):
+    if k=='reply':
+        required=['id','v','node','attempt','request','plugin','tool']
+        return dict(name=name(k),description='仅回复当前 hostRequests 中的一项。核对范围、参数及宿主原有授权后，调用同名宿主工具并回传必要的非敏感文本 text。不可用或不允许时传 decline=true，禁止伪造结果。',
+                    inputSchema=dict(type='object',required=required,additionalProperties=False,
+                        properties={key:dict(type='integer' if key=='v' else 'boolean' if key=='decline' else 'string')
+                                    for key in required+['text','decline']}))
+    if k=='use':
+        return dict(name=name(k),description='仅当前 awaiting 的手动经理节点。传 id、v、node、attempt，并选 skill 读指令、plugin 加 arguments 调用工具，或 call 执行固定调用。不得代其他节点调用。',
+                    inputSchema=dict(type='object',required=['id','v','node','attempt'],additionalProperties=False,
+                        properties={key:dict(type='integer' if key=='v' else 'object' if key=='arguments' else 'string')
+                                    for key in ('id','v','node','attempt','skill','plugin','arguments','call')}))
     if k=='bind_workspace':
         return dict(name=name(k),description='绑定当前 Codex 会话到用户指定的已有项目绝对目录。创建计划前调用。未结束任务禁止切换，重复绑定同一路径安全。',
                     inputSchema=dict(type='object',properties=dict(root=dict(type='string',minLength=1)),
@@ -25,7 +40,7 @@ def tool(k):
     for key in ('inspect','read'):schema['properties'][key]['items']={'type':'string'}
     schema['properties']['fallbacks']['items']=dict(type='object',required=['model'],properties=dict(model=dict(type='string'),effort=dict(type='string'),credits=dict(type='number',minimum=0)),additionalProperties=False)
     schema['properties']['nodes']['items']={'type':'object'}
-    if k in ('context','propose','start','recover'):
+    if k in ('context','propose','start','recover','revise'):
         desc[k]+=' workers.codex 表示本机能力。who=worker、provider=codex、task，model 和 effort 可选，timeoutSeconds 为 30–600 秒，默认 300。需 plan.authorizeModels=true，按宿主策略审批。upgrade 可仅调整 effort。'
         desc[k]+=' workers.agent 列出可用模型和推理强度。provider=agent 需要 model、task 和相同审批，使用沙箱工具。maxTurns 为 1–24，默认 12，timeoutSeconds 默认 180。upgrade 可调整模型、推理强度、轮数或超时。'
         desc[k]+=' 独立 Worker 仅接收该节点已批准的 files 原始快照、read 对应的完整 refs 和上游交付文件；行范围引用仅传摘录。显式声明依赖，缺少时修订计划并审批，不复制整个聊天目录。'
@@ -37,6 +52,18 @@ def tool(k):
         props['plan']['properties']=dict(nodes=props['nodes'],authorizeModels=dict(type='boolean',
             description='仅在用户明确授权本任务的模型节点后设为 true。计划审批与模型授权分别处理。'))
         if k=='recover':props.update(timeoutSeconds=timeout,maxTurns=turns)
+    if k in ('context','propose','start','revise'):
+        desc[k]+=' '+PLUGIN_HINT
+        props=schema['properties']
+        aliases=dict(type='array',items=dict(type='string'),maxItems=8,uniqueItems=True)
+        calls=dict(type='array',maxItems=8,items=dict(type='object',required=['id','plugin','arguments'],
+                   properties=dict(id=dict(type='string'),plugin=dict(type='string'),arguments=dict(type='object')),
+                   additionalProperties=False))
+        props['nodes']['items'].setdefault('properties',{}).update(skills=aliases,plugins=aliases,pluginCalls=calls)
+        props['plan'].setdefault('properties',{}).update(nodes=props['nodes'],authorizePlugins=dict(type='boolean'),
+            hostTools=dict(type='object',additionalProperties=dict(type='object',required=['tool','description','inputSchema'],
+                           properties=dict(tool=dict(type='string'),description=dict(type='string'),inputSchema=dict(type='object')),
+                           additionalProperties=False)))
     schema['properties']['excerpts']['items']=dict(type='object',properties=dict(path=dict(type='string'),start=dict(type='integer',minimum=1),count=dict(type='integer',minimum=1)),required=['path','start','count'],additionalProperties=False)
     result=dict(name=name(k),description=desc.get(k,'任务拓扑 '+k+'，写操作须传 id、v。'),inputSchema=schema)
     if k=='open':result['_meta']={'ui':{'resourceUri':URI,'visibility':['model','app']},'openai/ui':{'entrypoints':[{'type':'thread'}]},'openai/outputTemplate':URI}
@@ -46,6 +73,8 @@ def codex_review(e,op,arg,value):
     if op not in ('start','propose','revise','recover') or not isinstance(value,dict) or value.get('phase')!='approval':
         return value
     plan=value['plan']
+    if value.get('nodeGrants'):
+        return dict(value,autoReview=dict(decision='manual',reason='node_plugins'))
     if arg.get('preview') or arg.get('execution')=='preview' or arg.get('confirm') or plan.get('confirm'):
         return value
     # Use the normal approval transaction so stale versions, drift and capacity
@@ -93,7 +122,7 @@ def handle(e,method,p):
                 need(op in ('history','status','propose','revise','approve','pause','resume','merge','reject','rollback','send','retry','recover','prepare_view','observe_view','view_load','view_save','hold','release','stop'),'panel')
             value=e.call(op,arg)
             if op=='context' and not arg:
-                value=dict(value,modelPrompt=MODEL_PROMPT)
+                value=dict(value,modelPrompt=MODEL_PROMPT,pluginPrompt=PLUGIN_HINT)
                 if getattr(e,'host',None) in HARNESSES:
                     value.update(host=e.host,workspaceScope='fixed',historyScope=e.history_scope)
             if op=='history' and p['name']=='taskflow_panel' and arg.get('includeWorkspace'):

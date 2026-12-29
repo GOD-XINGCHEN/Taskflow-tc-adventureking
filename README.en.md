@@ -1,5 +1,7 @@
 # TaskFlow
 
+The development branch supports [per-node Skills and plugin access](docs/node-plugins.md). Select existing Markdown skills, allow specific local MCP tools or request a tool through the current host. Access is off by default and requires separate consent and plan approval. Discovery runs offline.
+
 Generate private [plugins and MCP configurations](docs/harnesses.md) for Claude Code, Gemini CLI, GitHub Copilot CLI, Cursor, OpenCode, VS Code and generic stdio clients with `python3 -I -B tools/build_harness.py all /path/to/new-output --workspace /path/to/project`. Use separate directories. Local builds contain machine-specific paths. History defaults to the server process. An explicit `--profile` shares history only within a host and project.
 
 The published 1.1.6 release targets Windows x64. For Linux or macOS use the [development build and test guide](docs/platforms.md). The manager prompt asks once per new task about model access, concurrency and usage unless the user has already made a choice. Explicit session-wide consent applies only in the current session. New sessions ask again.
@@ -24,7 +26,7 @@ Both panels use bundled elkjs for layered layout and orthogonal routing. When A 
 
 ![Simulated review of a price comparison](https://raw.githubusercontent.com/tc-adventureking/Taskflow/v1.1.6/docs/graph-v1.png)
 
-Independent workers receive only approved output-file snapshots (files), full references selected by read, and upstream artifacts. Range references stay excerpts; explicitly declare the required build configuration, dependencies and tests. The whole chat directory is never copied. The 2,000-file / 64 MiB sandbox limits remain.
+The worker sandbox copies only approved output-file snapshots (files), full references selected by read, and upstream artifacts. Range references stay excerpts. Declare the required build configuration, dependencies and tests explicitly. The whole chat directory is never copied. The 2,000-file / 64 MiB sandbox limits remain. Separately approved skills and tool results are supplied as node inputs.
 
 ## DeepSeek Harness
 

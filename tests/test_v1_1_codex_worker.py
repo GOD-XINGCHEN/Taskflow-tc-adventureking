@@ -184,9 +184,20 @@ class Test(unittest.TestCase):
         self.assertIn('apps = false',cfg)
         self.assertIn('browser_use = false',cfg)
         self.assertIn('computer_use = false',cfg)
+        for flag in ('plugins','remote_plugin','skill_mcp_dependency_install','daemon_auto_start'):
+            self.assertIn(flag+' = false',cfg)
         self.assertNotIn('mcp_servers',cfg)
         self.assertNotIn('evil',cfg)
         self.assertFalse((iso/'plugins').exists())
+
+    @unittest.skipUnless(os.name=='nt','Windows extended paths')
+    def test_long_worker_cache_cleanup(self):
+        home = self.store/'cache'
+        target = Path('\\\\?\\'+str(home))/'plugins'/('a'*122)/('b'*120)
+        target.mkdir(parents=True)
+        (target/'tool.json').write_text('{}')
+        sandbox.cleanup_sandbox(home)
+        self.assertFalse(home.exists())
 
     def test_sandbox_secret_content_scan(self):
         (self.root/'safe.py').write_text('x = 1\n')

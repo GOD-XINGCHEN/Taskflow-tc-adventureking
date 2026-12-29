@@ -28,6 +28,11 @@ def validate_expr(expr,keys,depth=0):
         for v in expr.get('args',[]):validate_expr(v,keys,depth+1)
 def validate_node(n):
     keys=set(n.get('needs',[]))|{'ref:'+k for k in n.get('read',[])}
+    from node_catalog import requested
+    requested(n)
+    if 'action' in n or 'workspace' in n or n.get('provider'):
+        keys.update('skill:'+k for k in n.get('skills',[]))
+        keys.update('plugin:'+call['id'] for call in n.get('pluginCalls',[]))
     validate_expr(n.get('action'),keys)
     for t in n.get('tests',[]):
         if t.get('suite'):need('unittest' in n.get('tools',[]),'test_capability')

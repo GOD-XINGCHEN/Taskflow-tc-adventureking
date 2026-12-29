@@ -1,5 +1,6 @@
 """Private attempt copy and declared UTF-8 output boundary."""
 import hashlib
+import os
 import re
 import shutil
 from pathlib import Path
@@ -148,5 +149,11 @@ def collect_outputs(sandbox_dir: Path, declared_files: list[str], baseline: dict
 
 
 def cleanup_sandbox(sandbox_dir: Path):
-    if _safe(sandbox_dir):
-        shutil.rmtree(sandbox_dir, ignore_errors=True)
+    if not _safe(sandbox_dir):
+        return
+    # Windows CLI caches can exceed MAX_PATH even when the attempt directory is short.
+    if os.name=='nt':
+        absolute = os.path.abspath(sandbox_dir)
+        if not absolute.startswith('\\\\'):
+            sandbox_dir = Path('\\\\?\\'+absolute)
+    shutil.rmtree(sandbox_dir, ignore_errors=True)

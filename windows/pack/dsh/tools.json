@@ -379,7 +379,7 @@
   },
   {
     "name": "taskflow_pm_context",
-    "description": "每个新任务开始时，先查 taskflow_pm_context，在首次定案前主动询问一次模型授权。说清可用模型、建议并发数和可能消耗额度，询问“本次允许使用这些模型节点并发开发吗？”本任务已明确授权或拒绝时不重复问。用户明确授权整个当前会话时，在该范围内直接执行，单次授权只限本任务。新会话重新询问，未获明确同意不得启用模型节点。\n空参取部署声明 resources 、同会话 history 和 experience，按授权与任务自由拆分和指派，无默认图。传 id、v 重比剩余工作，也可加 plan 试算 routes 与 outlook，用 managerReason 留下决策依据。模型节点 who=worker、provider=chat、model、task，可选 effort、credits、fallbacks（各自 model、effort、credits）和 routing（primary、reliability、cost、speed），必须先获用户授权，按宿主策略审批。inspect 返回授权文件依赖提示，read 选择全文，excerpts 单独按 path、start、count 取行。比较 plan。nodes 每项 id, seconds, needs, files, action 或 who=manager 等待提交。 最终审核自动连接所有终点。以 output.md 为交付报告，可明确声明该文件，否则自动汇总。交付必须有计划级 required 与 tests。用 read 读取每个 file:相对路径及无文件终点节点 ID 断言预期值，或用受信套件。未覆盖请 revise。 workers.codex 表示本机能力。who=worker、provider=codex、task，model 和 effort 可选，timeoutSeconds 为 30–600 秒，默认 300。需 plan.authorizeModels=true，按宿主策略审批。upgrade 可仅调整 effort。 workers.agent 列出可用模型和推理强度。provider=agent 需要 model、task 和相同审批，使用沙箱工具。maxTurns 为 1–24，默认 12，timeoutSeconds 默认 180。upgrade 可调整模型、推理强度、轮数或超时。 独立 Worker 仅接收该节点已批准的 files 原始快照、read 对应的完整 refs 和上游交付文件；行范围引用仅传摘录。显式声明依赖，缺少时修订计划并审批，不复制整个聊天目录。",
+    "description": "每个新任务开始时，先查 taskflow_pm_context，在首次定案前主动询问一次模型授权。说清可用模型、建议并发数和可能消耗额度，询问“本次允许使用这些模型节点并发开发吗？”本任务已明确授权或拒绝时不重复问。用户明确授权整个当前会话时，在该范围内直接执行，单次授权只限本任务。新会话重新询问，未获明确同意不得启用模型节点。\n空参取部署声明 resources 、同会话 history 和 experience，按授权与任务自由拆分和指派，无默认图。传 id、v 重比剩余工作，也可加 plan 试算 routes 与 outlook，用 managerReason 留下决策依据。模型节点 who=worker、provider=chat、model、task，可选 effort、credits、fallbacks（各自 model、effort、credits）和 routing（primary、reliability、cost、speed），必须先获用户授权，按宿主策略审批。inspect 返回授权文件依赖提示，read 选择全文，excerpts 单独按 path、start、count 取行。比较 plan。nodes 每项 id, seconds, needs, files, action 或 who=manager 等待提交。 最终审核自动连接所有终点。以 output.md 为交付报告，可明确声明该文件，否则自动汇总。交付必须有计划级 required 与 tests。用 read 读取每个 file:相对路径及无文件终点节点 ID 断言预期值，或用受信套件。未覆盖请 revise。 workers.codex 表示本机能力。who=worker、provider=codex、task，model 和 effort 可选，timeoutSeconds 为 30–600 秒，默认 300。需 plan.authorizeModels=true，按宿主策略审批。upgrade 可仅调整 effort。 workers.agent 列出可用模型和推理强度。provider=agent 需要 model、task 和相同审批，使用沙箱工具。maxTurns 为 1–24，默认 12，timeoutSeconds 默认 180。upgrade 可调整模型、推理强度、轮数或超时。 独立 Worker 仅接收该节点已批准的 files 原始快照、read 对应的完整 refs 和上游交付文件；行范围引用仅传摘录。显式声明依赖，缺少时修订计划并审批，不复制整个聊天目录。 空参 context 的 nodeCatalog 仅列出本机已登记能力。按需为各节点单独选择 skills 别名。多轮 agent、codex 和手动经理节点用 plugins 指定可调用工具，单轮或计算节点用 pluginCalls 指定固定调用。告知用户技能、工具和输入范围，用户同意后才可设置 plan.authorizePlugins=true 并批准当前版本。模型授权不包含插件授权。宿主已有的工具可声明 plan.hostTools，经理按 status.hostRequests 核对并调用后用 taskflow_pm_reply 回复。禁止自行下载、扩大权限或把口令写入计划。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -428,6 +428,46 @@
                     "minimum": 1,
                     "maximum": 24,
                     "default": 12
+                  },
+                  "skills": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 8,
+                    "uniqueItems": true
+                  },
+                  "plugins": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 8,
+                    "uniqueItems": true
+                  },
+                  "pluginCalls": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "plugin",
+                        "arguments"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "plugin": {
+                          "type": "string"
+                        },
+                        "arguments": {
+                          "type": "object"
+                        }
+                      },
+                      "additionalProperties": false
+                    }
                   }
                 }
               }
@@ -435,6 +475,32 @@
             "authorizeModels": {
               "type": "boolean",
               "description": "仅在用户明确授权本任务的模型节点后设为 true。计划审批与模型授权分别处理。"
+            },
+            "authorizePlugins": {
+              "type": "boolean"
+            },
+            "hostTools": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "required": [
+                  "tool",
+                  "description",
+                  "inputSchema"
+                ],
+                "properties": {
+                  "tool": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "inputSchema": {
+                    "type": "object"
+                  }
+                },
+                "additionalProperties": false
+              }
             }
           }
         },
@@ -513,6 +579,46 @@
                 "minimum": 1,
                 "maximum": 24,
                 "default": 12
+              },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 8,
+                "uniqueItems": true
+              },
+              "plugins": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 8,
+                "uniqueItems": true
+              },
+              "pluginCalls": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "plugin",
+                    "arguments"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "plugin": {
+                      "type": "string"
+                    },
+                    "arguments": {
+                      "type": "object"
+                    }
+                  },
+                  "additionalProperties": false
+                }
               }
             }
           }
@@ -630,7 +736,7 @@
   },
   {
     "name": "taskflow_pm_propose",
-    "description": "每个新任务开始时，先查 taskflow_pm_context，在首次定案前主动询问一次模型授权。说清可用模型、建议并发数和可能消耗额度，询问“本次允许使用这些模型节点并发开发吗？”本任务已明确授权或拒绝时不重复问。用户明确授权整个当前会话时，在该范围内直接执行，单次授权只限本任务。新会话重新询问，未获明确同意不得启用模型节点。\n提交拓扑，已授权模型计划默认自动审查。手动确认传 confirm=true。 最终审核自动连接所有终点。以 output.md 为交付报告，可明确声明该文件，否则自动汇总。交付必须有计划级 required 与 tests。用 read 读取每个 file:相对路径及无文件终点节点 ID 断言预期值，或用受信套件。未覆盖请 revise。 workers.codex 表示本机能力。who=worker、provider=codex、task，model 和 effort 可选，timeoutSeconds 为 30–600 秒，默认 300。需 plan.authorizeModels=true，按宿主策略审批。upgrade 可仅调整 effort。 workers.agent 列出可用模型和推理强度。provider=agent 需要 model、task 和相同审批，使用沙箱工具。maxTurns 为 1–24，默认 12，timeoutSeconds 默认 180。upgrade 可调整模型、推理强度、轮数或超时。 独立 Worker 仅接收该节点已批准的 files 原始快照、read 对应的完整 refs 和上游交付文件；行范围引用仅传摘录。显式声明依赖，缺少时修订计划并审批，不复制整个聊天目录。",
+    "description": "每个新任务开始时，先查 taskflow_pm_context，在首次定案前主动询问一次模型授权。说清可用模型、建议并发数和可能消耗额度，询问“本次允许使用这些模型节点并发开发吗？”本任务已明确授权或拒绝时不重复问。用户明确授权整个当前会话时，在该范围内直接执行，单次授权只限本任务。新会话重新询问，未获明确同意不得启用模型节点。\n提交拓扑，已授权模型计划默认自动审查。手动确认传 confirm=true。 最终审核自动连接所有终点。以 output.md 为交付报告，可明确声明该文件，否则自动汇总。交付必须有计划级 required 与 tests。用 read 读取每个 file:相对路径及无文件终点节点 ID 断言预期值，或用受信套件。未覆盖请 revise。 workers.codex 表示本机能力。who=worker、provider=codex、task，model 和 effort 可选，timeoutSeconds 为 30–600 秒，默认 300。需 plan.authorizeModels=true，按宿主策略审批。upgrade 可仅调整 effort。 workers.agent 列出可用模型和推理强度。provider=agent 需要 model、task 和相同审批，使用沙箱工具。maxTurns 为 1–24，默认 12，timeoutSeconds 默认 180。upgrade 可调整模型、推理强度、轮数或超时。 独立 Worker 仅接收该节点已批准的 files 原始快照、read 对应的完整 refs 和上游交付文件；行范围引用仅传摘录。显式声明依赖，缺少时修订计划并审批，不复制整个聊天目录。 空参 context 的 nodeCatalog 仅列出本机已登记能力。按需为各节点单独选择 skills 别名。多轮 agent、codex 和手动经理节点用 plugins 指定可调用工具，单轮或计算节点用 pluginCalls 指定固定调用。告知用户技能、工具和输入范围，用户同意后才可设置 plan.authorizePlugins=true 并批准当前版本。模型授权不包含插件授权。宿主已有的工具可声明 plan.hostTools，经理按 status.hostRequests 核对并调用后用 taskflow_pm_reply 回复。禁止自行下载、扩大权限或把口令写入计划。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -679,6 +785,46 @@
                     "minimum": 1,
                     "maximum": 24,
                     "default": 12
+                  },
+                  "skills": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 8,
+                    "uniqueItems": true
+                  },
+                  "plugins": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 8,
+                    "uniqueItems": true
+                  },
+                  "pluginCalls": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "plugin",
+                        "arguments"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "plugin": {
+                          "type": "string"
+                        },
+                        "arguments": {
+                          "type": "object"
+                        }
+                      },
+                      "additionalProperties": false
+                    }
                   }
                 }
               }
@@ -686,6 +832,32 @@
             "authorizeModels": {
               "type": "boolean",
               "description": "仅在用户明确授权本任务的模型节点后设为 true。计划审批与模型授权分别处理。"
+            },
+            "authorizePlugins": {
+              "type": "boolean"
+            },
+            "hostTools": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "required": [
+                  "tool",
+                  "description",
+                  "inputSchema"
+                ],
+                "properties": {
+                  "tool": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "inputSchema": {
+                    "type": "object"
+                  }
+                },
+                "additionalProperties": false
+              }
             }
           }
         },
@@ -764,6 +936,46 @@
                 "minimum": 1,
                 "maximum": 24,
                 "default": 12
+              },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 8,
+                "uniqueItems": true
+              },
+              "plugins": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 8,
+                "uniqueItems": true
+              },
+              "pluginCalls": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "plugin",
+                    "arguments"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "plugin": {
+                      "type": "string"
+                    },
+                    "arguments": {
+                      "type": "object"
+                    }
+                  },
+                  "additionalProperties": false
+                }
               }
             }
           }
@@ -881,7 +1093,7 @@
   },
   {
     "name": "taskflow_pm_start",
-    "description": "每个新任务开始时，先查 taskflow_pm_context，在首次定案前主动询问一次模型授权。说清可用模型、建议并发数和可能消耗额度，询问“本次允许使用这些模型节点并发开发吗？”本任务已明确授权或拒绝时不重复问。用户明确授权整个当前会话时，在该范围内直接执行，单次授权只限本任务。新会话重新询问，未获明确同意不得启用模型节点。\n自主执行 plan。用户要求确认时必须 confirm=true。 最终审核自动连接所有终点。以 output.md 为交付报告，可明确声明该文件，否则自动汇总。交付必须有计划级 required 与 tests。用 read 读取每个 file:相对路径及无文件终点节点 ID 断言预期值，或用受信套件。未覆盖请 revise。 workers.codex 表示本机能力。who=worker、provider=codex、task，model 和 effort 可选，timeoutSeconds 为 30–600 秒，默认 300。需 plan.authorizeModels=true，按宿主策略审批。upgrade 可仅调整 effort。 workers.agent 列出可用模型和推理强度。provider=agent 需要 model、task 和相同审批，使用沙箱工具。maxTurns 为 1–24，默认 12，timeoutSeconds 默认 180。upgrade 可调整模型、推理强度、轮数或超时。 独立 Worker 仅接收该节点已批准的 files 原始快照、read 对应的完整 refs 和上游交付文件；行范围引用仅传摘录。显式声明依赖，缺少时修订计划并审批，不复制整个聊天目录。",
+    "description": "每个新任务开始时，先查 taskflow_pm_context，在首次定案前主动询问一次模型授权。说清可用模型、建议并发数和可能消耗额度，询问“本次允许使用这些模型节点并发开发吗？”本任务已明确授权或拒绝时不重复问。用户明确授权整个当前会话时，在该范围内直接执行，单次授权只限本任务。新会话重新询问，未获明确同意不得启用模型节点。\n自主执行 plan。用户要求确认时必须 confirm=true。 最终审核自动连接所有终点。以 output.md 为交付报告，可明确声明该文件，否则自动汇总。交付必须有计划级 required 与 tests。用 read 读取每个 file:相对路径及无文件终点节点 ID 断言预期值，或用受信套件。未覆盖请 revise。 workers.codex 表示本机能力。who=worker、provider=codex、task，model 和 effort 可选，timeoutSeconds 为 30–600 秒，默认 300。需 plan.authorizeModels=true，按宿主策略审批。upgrade 可仅调整 effort。 workers.agent 列出可用模型和推理强度。provider=agent 需要 model、task 和相同审批，使用沙箱工具。maxTurns 为 1–24，默认 12，timeoutSeconds 默认 180。upgrade 可调整模型、推理强度、轮数或超时。 独立 Worker 仅接收该节点已批准的 files 原始快照、read 对应的完整 refs 和上游交付文件；行范围引用仅传摘录。显式声明依赖，缺少时修订计划并审批，不复制整个聊天目录。 空参 context 的 nodeCatalog 仅列出本机已登记能力。按需为各节点单独选择 skills 别名。多轮 agent、codex 和手动经理节点用 plugins 指定可调用工具，单轮或计算节点用 pluginCalls 指定固定调用。告知用户技能、工具和输入范围，用户同意后才可设置 plan.authorizePlugins=true 并批准当前版本。模型授权不包含插件授权。宿主已有的工具可声明 plan.hostTools，经理按 status.hostRequests 核对并调用后用 taskflow_pm_reply 回复。禁止自行下载、扩大权限或把口令写入计划。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -930,6 +1142,46 @@
                     "minimum": 1,
                     "maximum": 24,
                     "default": 12
+                  },
+                  "skills": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 8,
+                    "uniqueItems": true
+                  },
+                  "plugins": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 8,
+                    "uniqueItems": true
+                  },
+                  "pluginCalls": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "plugin",
+                        "arguments"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "plugin": {
+                          "type": "string"
+                        },
+                        "arguments": {
+                          "type": "object"
+                        }
+                      },
+                      "additionalProperties": false
+                    }
                   }
                 }
               }
@@ -937,6 +1189,32 @@
             "authorizeModels": {
               "type": "boolean",
               "description": "仅在用户明确授权本任务的模型节点后设为 true。计划审批与模型授权分别处理。"
+            },
+            "authorizePlugins": {
+              "type": "boolean"
+            },
+            "hostTools": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "required": [
+                  "tool",
+                  "description",
+                  "inputSchema"
+                ],
+                "properties": {
+                  "tool": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "inputSchema": {
+                    "type": "object"
+                  }
+                },
+                "additionalProperties": false
+              }
             }
           }
         },
@@ -1015,6 +1293,46 @@
                 "minimum": 1,
                 "maximum": 24,
                 "default": 12
+              },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 8,
+                "uniqueItems": true
+              },
+              "plugins": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 8,
+                "uniqueItems": true
+              },
+              "pluginCalls": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "plugin",
+                    "arguments"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "plugin": {
+                      "type": "string"
+                    },
+                    "arguments": {
+                      "type": "object"
+                    }
+                  },
+                  "additionalProperties": false
+                }
               }
             }
           }
@@ -1840,7 +2158,7 @@
   },
   {
     "name": "taskflow_revise",
-    "description": "修订计划，传 id、v、plan。 最终审核自动连接所有终点。以 output.md 为交付报告，可明确声明该文件，否则自动汇总。交付必须有计划级 required 与 tests。用 read 读取每个 file:相对路径及无文件终点节点 ID 断言预期值，或用受信套件。未覆盖请 revise。",
+    "description": "修订计划，传 id、v、plan。 最终审核自动连接所有终点。以 output.md 为交付报告，可明确声明该文件，否则自动汇总。交付必须有计划级 required 与 tests。用 read 读取每个 file:相对路径及无文件终点节点 ID 断言预期值，或用受信套件。未覆盖请 revise。 workers.codex 表示本机能力。who=worker、provider=codex、task，model 和 effort 可选，timeoutSeconds 为 30–600 秒，默认 300。需 plan.authorizeModels=true，按宿主策略审批。upgrade 可仅调整 effort。 workers.agent 列出可用模型和推理强度。provider=agent 需要 model、task 和相同审批，使用沙箱工具。maxTurns 为 1–24，默认 12，timeoutSeconds 默认 180。upgrade 可调整模型、推理强度、轮数或超时。 独立 Worker 仅接收该节点已批准的 files 原始快照、read 对应的完整 refs 和上游交付文件；行范围引用仅传摘录。显式声明依赖，缺少时修订计划并审批，不复制整个聊天目录。 空参 context 的 nodeCatalog 仅列出本机已登记能力。按需为各节点单独选择 skills 别名。多轮 agent、codex 和手动经理节点用 plugins 指定可调用工具，单轮或计算节点用 pluginCalls 指定固定调用。告知用户技能、工具和输入范围，用户同意后才可设置 plan.authorizePlugins=true 并批准当前版本。模型授权不包含插件授权。宿主已有的工具可声明 plan.hostTools，经理按 status.hostRequests 核对并调用后用 taskflow_pm_reply 回复。禁止自行下载、扩大权限或把口令写入计划。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1854,7 +2172,116 @@
           "type": "string"
         },
         "plan": {
-          "type": "object"
+          "type": "object",
+          "properties": {
+            "nodes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "enum": [
+                      "chat",
+                      "codex",
+                      "agent"
+                    ]
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "effort": {
+                    "type": "string"
+                  },
+                  "task": {
+                    "type": "string"
+                  },
+                  "timeoutSeconds": {
+                    "type": "integer",
+                    "minimum": 30,
+                    "maximum": 600,
+                    "description": "codex 默认 300 秒，agent 默认 180 秒。"
+                  },
+                  "maxTurns": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 24,
+                    "default": 12
+                  },
+                  "skills": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 8,
+                    "uniqueItems": true
+                  },
+                  "plugins": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 8,
+                    "uniqueItems": true
+                  },
+                  "pluginCalls": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "plugin",
+                        "arguments"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "plugin": {
+                          "type": "string"
+                        },
+                        "arguments": {
+                          "type": "object"
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  }
+                }
+              }
+            },
+            "authorizeModels": {
+              "type": "boolean",
+              "description": "仅在用户明确授权本任务的模型节点后设为 true。计划审批与模型授权分别处理。"
+            },
+            "authorizePlugins": {
+              "type": "boolean"
+            },
+            "hostTools": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "required": [
+                  "tool",
+                  "description",
+                  "inputSchema"
+                ],
+                "properties": {
+                  "tool": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "inputSchema": {
+                    "type": "object"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
         },
         "op": {
           "type": "string"
@@ -1901,7 +2328,78 @@
         "nodes": {
           "type": "array",
           "items": {
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "provider": {
+                "type": "string",
+                "enum": [
+                  "chat",
+                  "codex",
+                  "agent"
+                ]
+              },
+              "model": {
+                "type": "string"
+              },
+              "effort": {
+                "type": "string"
+              },
+              "task": {
+                "type": "string"
+              },
+              "timeoutSeconds": {
+                "type": "integer",
+                "minimum": 30,
+                "maximum": 600,
+                "description": "codex 默认 300 秒，agent 默认 180 秒。"
+              },
+              "maxTurns": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 24,
+                "default": 12
+              },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 8,
+                "uniqueItems": true
+              },
+              "plugins": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 8,
+                "uniqueItems": true
+              },
+              "pluginCalls": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "plugin",
+                    "arguments"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "plugin": {
+                      "type": "string"
+                    },
+                    "arguments": {
+                      "type": "object"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            }
           }
         },
         "confirm": {
@@ -4754,6 +5252,92 @@
         }
       },
       "additionalProperties": true
+    }
+  },
+  {
+    "name": "taskflow_pm_use",
+    "description": "仅当前 awaiting 的手动经理节点。传 id、v、node、attempt，并选 skill 读指令、plugin 加 arguments 调用工具，或 call 执行固定调用。不得代其他节点调用。",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "id",
+        "v",
+        "node",
+        "attempt"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "v": {
+          "type": "integer"
+        },
+        "node": {
+          "type": "string"
+        },
+        "attempt": {
+          "type": "string"
+        },
+        "skill": {
+          "type": "string"
+        },
+        "plugin": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "object"
+        },
+        "call": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "taskflow_pm_reply",
+    "description": "仅回复当前 hostRequests 中的一项。核对范围、参数及宿主原有授权后，调用同名宿主工具并回传必要的非敏感文本 text。不可用或不允许时传 decline=true，禁止伪造结果。",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "id",
+        "v",
+        "node",
+        "attempt",
+        "request",
+        "plugin",
+        "tool"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "v": {
+          "type": "integer"
+        },
+        "node": {
+          "type": "string"
+        },
+        "attempt": {
+          "type": "string"
+        },
+        "request": {
+          "type": "string"
+        },
+        "plugin": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "decline": {
+          "type": "boolean"
+        }
+      }
     }
   }
 ]

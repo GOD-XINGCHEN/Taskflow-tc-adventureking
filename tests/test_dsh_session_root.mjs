@@ -45,6 +45,12 @@ try{
  for(const op of ['pm_context','pm_start','pm_propose']){
    assert.ok(tools.get('taskflow_'+op).description.includes(modelPrompt),op)
  }
+ for(const op of ['pm_propose','revise']){
+   const props=tools.get('taskflow_'+op).parameters.properties.plan.properties
+   for(const key of ['authorizeModels','authorizePlugins','hostTools'])assert.ok(props[key],key)
+   for(const key of ['provider','model','task','plugins','pluginCalls','skills'])assert.ok(props.nodes.items.properties[key],key)
+ }
+ assert.ok(tools.has('taskflow_pm_reply')&&tools.has('taskflow_pm_use'))
  assert.notDeepEqual(directoryId(a),directoryId(b))
  const context=await call('one',a,'pm_context')
  assert.equal(context.modelPrompt,modelPrompt)
