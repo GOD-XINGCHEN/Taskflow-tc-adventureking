@@ -1,0 +1,18 @@
+{
+  "nodes": [
+    {"id": "a", "who": "manager", "seconds": 1, "files": ["a.txt"], "action": "A"},
+    {"id": "b", "who": "manager", "seconds": 1, "needs": ["a"], "files": ["b.txt"], "action": "B"}
+  ],
+  "required": ["concat"],
+  "tests": [
+    {"id": "concat", "checks": [
+      {
+        "expr": {"op": "concat", "args": [
+          {"op": "read", "key": "file:a.txt"},
+          {"op": "read", "key": "file:b.txt"}
+        ]},
+        "expected": "AB"
+      }
+    ]}
+  ]
+}

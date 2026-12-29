@@ -1,7 +1,42 @@
 """Platform defaults for the source plugins. Explicit offline settings take priority."""
 import os
 from pathlib import Path
+import re
 import sys
+import uuid
+
+
+HARNESSES = ('claude','gemini','copilot','cursor','opencode','vscode','stdio')
+
+
+def valid_profile(value):
+    return isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',value)
+
+
+def fixed_session(opts):
+    """A foreign MCP client may provide neither a thread ID nor a working directory."""
+    if opts.plugin or opts.legacy_root:
+        raise ValueError('ambiguous harness configuration')
+    if not opts.root or not Path(opts.root).is_absolute() or opts.root.startswith(('\\\\','//')):
+        raise ValueError('absolute local workspace required')
+    root = Path(opts.root).resolve(strict=True)
+    if not root.is_dir() or root.parent==root:
+        raise ValueError('invalid workspace')
+    base = data_root()
+    store = Path(opts.store) if opts.store else base/opts.harness if base else None
+    if not store or not store.is_absolute():
+        raise ValueError('absolute data directory required')
+    store = store.resolve()
+    plugin = Path(__file__).resolve().parent.parent
+    for a,b in ((root,store),(root,plugin),(store,plugin)):
+        if a.is_relative_to(b) or b.is_relative_to(a):
+            raise ValueError('workspace_overlap')
+    if opts.profile is not None and not valid_profile(opts.profile):
+        raise ValueError('invalid profile')
+    opts.root,opts.store = str(root),store
+    # Only the operator's launch settings may opt into history across processes.
+    identity = 'profile/'+opts.profile if opts.profile else 'process/'+uuid.uuid4().hex
+    return opts.harness+'/'+identity
 
 
 def data_root(platform=None, env=None):

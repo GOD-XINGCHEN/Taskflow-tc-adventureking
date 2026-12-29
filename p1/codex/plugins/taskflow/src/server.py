@@ -2,7 +2,7 @@ import argparse,sys,json,os,threading
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from core import Engine,HOME,dump,need,Refusal
-from deployment import data_root,private_directory
+from deployment import data_root,private_directory,HARNESSES,fixed_session
 VERSION='1.1.6'
 MODEL_PROMPT=('每个新任务开始时，先查 taskflow_pm_context，在首次定案前主动询问一次模型授权。'
               '说清可用模型、建议并发数和可能消耗额度，询问“本次允许使用这些模型节点并发开发吗？”'
@@ -62,7 +62,12 @@ def codex_review(e,op,arg,value):
     return dict(approved,autoReview=dict(decision='approve' if approved['phase']=='running' else 'blocked',source='codex_policy',**ref))
 
 def handle(e,method,p):
-    if method=='initialize':return dict(protocolVersion=p.get('protocolVersion','2025-06-18'),capabilities={'tools':{},'resources':{}},serverInfo={'name':'taskflow-rewrite','version':VERSION})
+    if method=='initialize':
+        version=p.get('protocolVersion','2025-06-18')
+        if version not in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25'):
+            version='2025-11-25'
+        return dict(protocolVersion=version,capabilities={'tools':{},'resources':{}},
+                    serverInfo={'name':'taskflow-rewrite','version':VERSION},instructions=MODEL_PROMPT)
     if method=='ping':return {}
     if method=='resources/list':return dict(resources=[RESOURCE])
     if method=='resources/templates/list':return dict(resourceTemplates=[])
@@ -87,11 +92,16 @@ def handle(e,method,p):
                 op=arg.get('op','history') if op=='panel' else 'history'
                 need(op in ('history','status','propose','revise','approve','pause','resume','merge','reject','rollback','send','retry','recover','prepare_view','observe_view','view_load','view_save','hold','release','stop'),'panel')
             value=e.call(op,arg)
-            if op=='context' and not arg:value=dict(value,modelPrompt=MODEL_PROMPT)
+            if op=='context' and not arg:
+                value=dict(value,modelPrompt=MODEL_PROMPT)
+                if getattr(e,'host',None) in HARNESSES:
+                    value.update(host=e.host,workspaceScope='fixed',historyScope=e.history_scope)
             if op=='history' and p['name']=='taskflow_panel' and arg.get('includeWorkspace'):
                 value=dict(entries=value,root=str(e.root))
             if getattr(e,'host',None)=='codex':value=codex_review(e,op,arg,value)
-            if p['name']=='taskflow_open':return dict(content=[dict(type='text',text='当前会话任务拓扑')],_meta=dict(snapshot=value))
+            if p['name']=='taskflow_open':
+                text=dump(dict(root=str(e.root),entries=value)) if getattr(e,'host',None) in HARNESSES else '当前会话任务拓扑'
+                return dict(content=[dict(type='text',text=text)],_meta=dict(snapshot=value))
             return dict(content=[dict(type='text',text=dump(value))])
         except Exception as exc:
             return dict(isError=True,content=[dict(type='text',text=str(exc) or 'invalid')])
@@ -174,10 +184,16 @@ if __name__=='__main__':
     a.add_argument('--root');a.add_argument('--store');a.add_argument('--plugin',action='store_true')
     group=a.add_mutually_exclusive_group(required=True)
     group.add_argument('--session');group.add_argument('--codex',action='store_true')
+    group.add_argument('--harness',choices=HARNESSES)
+    a.add_argument('--profile',help='Explicit shared history name for one fixed harness and workspace')
     a.add_argument('--legacy-root')
     opts=a.parse_args();sessions={}
     if opts.codex:ops.append('bind_workspace')
-    if opts.plugin:
+    if opts.profile is not None and not opts.harness:a.error('--profile requires --harness')
+    if opts.harness:
+        try:opts.session=fixed_session(opts)
+        except (ValueError,OSError) as exc:a.error(str(exc))
+    elif opts.plugin:
         if opts.store or (opts.codex and opts.root):
             a.error('ambiguous workspace binding')
         override=os.getenv('TASKFLOW_CODEX_STORE' if opts.codex else 'TASKFLOW_DSH_STORE')
@@ -195,12 +211,15 @@ if __name__=='__main__':
     bindings=Workspaces(opts) if opts.codex and opts.store else None
     lock=threading.Lock()
     def serve(line):
-        msg={}
+        request_id=None
         try:
             from worker import unique
             msg=json.loads(line,object_pairs_hook=unique)
+            need(isinstance(msg,dict) and isinstance(msg.get('method'),str),'invalid_request')
             if 'id' not in msg:return
+            request_id=msg['id']
             p=msg.get('params',{});tid=opts.session
+            need(isinstance(p,dict) and isinstance(p.get('_meta',{}),dict),'invalid_params')
             if opts.codex:
                 tid=(p.get('_meta') or {}).get('threadId')
                 if isinstance(tid,str) and tid.strip():tid='codex/'+tid
@@ -220,7 +239,8 @@ if __name__=='__main__':
                                 root=Path(opts.root).resolve()
                                 plugin=HOME.resolve().parent
                                 need(root.parent!=root and not root.is_relative_to(plugin) and not plugin.is_relative_to(root),'workspace')
-                            sessions[tid]=Engine(opts.root,opts.store,tid,host='dsh')
+                            sessions[tid]=Engine(opts.root,opts.store,tid,host=opts.harness or 'dsh')
+                            if opts.harness:sessions[tid].history_scope='profile' if opts.profile else 'process'
                         engine=sessions[tid]
                     if p['name']=='taskflow_bind_workspace':
                         result=dict(content=[dict(type='text',text=dump(dict(root=str(engine.root),scope='thread')))])
@@ -229,9 +249,13 @@ if __name__=='__main__':
                     result=dict(isError=True,content=[dict(type='text',text=str(exc) or 'invalid')])
                 answer={'result':result}
             else:answer={'result':handle(None,msg['method'],p)}
+        except (json.JSONDecodeError,UnicodeDecodeError):
+            answer={'error':dict(code=-32700,message='parse_error')}
+        except Refusal as exc:
+            answer={'error':dict(code=-32602 if str(exc)=='invalid_params' else -32600,message=str(exc))}
         except Exception as exc:answer={'error':dict(code=-32601,message=str(exc))}
         with lock:
-            sys.stdout.buffer.write((dump(dict(jsonrpc='2.0',id=msg.get('id'),**answer))+'\n').encode());sys.stdout.buffer.flush()
+            sys.stdout.buffer.write((dump(dict(jsonrpc='2.0',id=request_id,**answer))+'\n').encode());sys.stdout.buffer.flush()
     for line in sys.stdin.buffer:
         try:long_wait=json.loads(line).get('params',{}).get('name')=='taskflow_delivery'
         except Exception:long_wait=False

@@ -1,0 +1,246 @@
+"""Launch the generated MCP commands locally. No host account, network or registration."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from threading import Timer
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT/'p1/codex/plugins/taskflow/src'
+sys.path.insert(0,str(SRC))
+from server import MODEL_PROMPT, VERSION
+from deployment import HARNESSES
+
+PLAN = json.loads((ROOT/'tests/fixtures/harness-plan.json').read_bytes())
+VARIABLES = dict(claude='CLAUDE_PLUGIN_ROOT',gemini='extensionPath',
+                 copilot='PLUGIN_ROOT',cursor='CURSOR_PLUGIN_ROOT')
+
+
+def config(path):
+    return json.loads(path.read_bytes())
+
+
+def command(folder, host, legacy=False):
+    if host=='opencode':
+        value = config(folder/('opencode-v1.json' if legacy else 'opencode.json'))['mcp']
+        server = (value if legacy else value['servers'])['taskflow']
+        assert server['type']=='local'
+        return server['command']
+    if host=='vscode' and legacy:
+        server = config(folder/'.vscode/mcp.json')['servers']['taskflow']
+    else:
+        name = dict(claude='.claude-plugin/plugin.json',gemini='gemini-extension.json',
+                    vscode='.mcp.json').get(host,'mcp.json')
+        server = config(folder/name)['mcpServers']['taskflow']
+    argv = [server['command'],*server['args']]
+    if host in VARIABLES:
+        variable = '$'+'{'+VARIABLES[host]+'}'
+        assert variable in argv[5]
+        argv[5] = argv[5].replace(variable,str(folder))
+    return argv
+
+
+class Peer:
+    def __init__(self, process):
+        self.process = process
+        self.seq = 0
+
+    def rpc(self, method, params=None):
+        self.seq += 1
+        msg = dict(jsonrpc='2.0',id=self.seq,method=method,params=params or {})
+        self.process.stdin.write(json.dumps(msg)+'\n')
+        self.process.stdin.flush()
+        result = json.loads(self.process.stdout.readline())
+        if result.get('id')!=self.seq or 'error' in result:
+            raise AssertionError(result)
+        return result['result']
+
+    def call(self, name, fail=None, **arguments):
+        # A client-provided cwd or thread must not change a deployment's scope.
+        params = dict(name='taskflow_'+name, arguments=arguments)
+        if name=='pm_context':
+            params['_meta']=dict(cwd='ignored',threadId='foreign')
+        result = self.rpc('tools/call',params)
+        text = result['content'][0]['text']
+        if fail:
+            if not result.get('isError') or fail not in text:
+                raise AssertionError(text)
+            return
+        if result.get('isError'):
+            raise AssertionError(text)
+        return json.loads(text)
+
+
+class Harness(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.base = Path(tmp.name).resolve()
+        cls.project = cls.base/'本地 & offline project'
+        cls.project.mkdir()
+        cls.out = cls.base/'plugins with space'
+        cls.env = {k:v for k,v in os.environ.items() if k.upper() in {
+            'PATH','SYSTEMROOT','WINDIR','PATHEXT','TEMP','TMP','LANG','TMPDIR'}}
+        cls.env.update(HOME=str(cls.base),XDG_DATA_HOME=str(cls.base/'data'),
+                       LOCALAPPDATA=str(cls.base/'win'),TF_ENABLE_CODEX_WORKER='0',TF_ENABLE_AGENT_WORKER='0')
+        cls.builder = [sys.executable,'-I','-B',str(ROOT/'tools/build_harness.py')]
+        subprocess.run([*cls.builder,'all',cls.out,'--workspace',cls.project],check=True,
+                       stdout=subprocess.PIPE,env=cls.env,cwd=cls.base,timeout=25)
+
+    @contextmanager
+    def open(self, host, *extra, legacy=False, argv=None):
+        cmd = argv or command(self.out/host,host,legacy)
+        with subprocess.Popen([*cmd,*extra],stdin=-1,stdout=-1,encoding='utf8',
+                              cwd=self.base,env=self.env) as process:
+            timer = Timer(35,process.kill)
+            timer.start()
+            try:
+                peer = Peer(process)
+                hello = peer.rpc('initialize',dict(protocolVersion='2025-11-25',capabilities={},
+                                                   clientInfo=dict(name='test',version='1')))
+                self.assertEqual(hello['protocolVersion'],'2025-11-25')
+                self.assertEqual(hello['instructions'],MODEL_PROMPT)
+                process.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+                yield peer
+            finally:
+                timer.cancel()
+                process.stdin.close()
+                self.assertEqual(process.wait(12),0)
+
+    def test_plugin_layout(self):
+        self.assertEqual(set(p.name for p in self.out.iterdir()),set(HARNESSES))
+        for host in HARNESSES:
+            folder = self.out/host
+            for name in ('src/server.py','src/board.html','src/posix_tree.py','NOTICE.txt','LICENSE'):
+                self.assertTrue((folder/name).is_file())
+            self.assertIn(MODEL_PROMPT,(folder/'skills/taskflow/SKILL.md').read_text('utf8'))
+            self.assertFalse(list(folder.rglob('*.db')))
+            self.assertFalse(list(folder.rglob('*.pyc')))
+            cmd = command(folder,host)
+            self.assertEqual(cmd[1:5],['-I','-B','-X','utf8'])
+            self.assertEqual(Path(cmd[5]).resolve(),folder/'src/server.py')
+            self.assertEqual(cmd[6:],['--harness',host,'--root',str(self.project)])
+            if host in ('opencode','vscode'):
+                self.assertEqual(cmd,command(folder,host,legacy=True))
+        for host,name in [('claude','.claude-plugin/plugin.json'),('cursor','.cursor-plugin/plugin.json'),
+                          ('copilot','plugin.json'),('gemini','gemini-extension.json')]:
+            meta = config(self.out/host/name)
+            self.assertEqual(meta['name'],'taskflow')
+            self.assertEqual(meta['version'],VERSION)
+        self.assertEqual(config(self.out/'cursor/.cursor-plugin/plugin.json')['mcpServers'],'./mcp.json')
+        self.assertIn(MODEL_PROMPT,(self.out/'gemini/GEMINI.md').read_text('utf8'))
+        copilot = self.out/'copilot'
+        for name in ('plugin','mcp'):
+            self.assertEqual(config(copilot/(name+'.json'))['$schema'],
+                             'https://agent-plugins.org/schemas/1.0.0/'+name+'.schema.json')
+        self.assertFalse(Path(command(copilot,'copilot')[0]).is_absolute())
+
+    def test_stdio(self):
+        for host in HARNESSES:
+            with self.subTest(host=host), self.open(host) as peer:
+                tools = {t['name']:t for t in peer.rpc('tools/list')['tools']}
+                self.assertNotIn('taskflow_bind_workspace',tools)
+                self.assertEqual(len(tools),25)
+                self.assertIn(MODEL_PROMPT,tools['taskflow_pm_propose']['description'])
+                context = peer.call('pm_context')
+                self.assertEqual(context['host'],host)
+                self.assertEqual(context['workspaceScope'],'fixed')
+                self.assertEqual(context['root'],str(self.project))
+                self.assertEqual(context['historyScope'],'process')
+                self.assertEqual(context['modelPrompt'],MODEL_PROMPT)
+                peer.call('bind_workspace',fail='host_managed_workspace',root=str(self.base))
+                self.assertEqual(peer.call('open')['entries'],[])
+                res = peer.rpc('resources/list')['resources'][0]
+                self.assertIn('mcp-app',res['mimeType'])
+                preview = peer.call('pm_context',plan=PLAN)
+                self.assertEqual(preview['decision']['chosen']['mode'],'direct')
+                row = peer.call('pm_propose',plan=PLAN,confirm=True)
+                self.assertEqual(row['phase'],'approval')
+                self.assertFalse(row['attempts'])
+                ref = dict(id=row['id'],v=row['v'])
+                # Simulated user accepts exactly this revision.
+                peer.call('approve',**ref)
+                latest = peer.call('delivery',seconds=10,**ref)
+                self.assertEqual(latest['phase'],'review',latest.get('error'))
+                self.assertEqual(latest['reviewNode']['needs'],['b'])
+                self.assertTrue(latest['checks'][0]['ok'])
+                peer.call('merge',fail='review',revision='stale',**ref)
+                self.assertFalse((self.project/'a.txt').exists())
+                delivered = peer.call('merge',revision=latest['revision'],**ref)
+                self.assertEqual(delivered['phase'],'delivered')
+                self.assertEqual((self.project/'a.txt').read_bytes()+(self.project/'b.txt').read_bytes(),b'AB')
+                self.assertEqual((self.project/'output.md').read_bytes(),latest['report'].encode())
+                self.assertEqual(peer.call('open')['entries'][0]['id'],row['id'])
+                peer.call('rollback',**ref)
+                self.assertEqual(list(self.project.iterdir()),[])
+
+    def test_isolation(self):
+        common = ['--store',str(self.base/'shared')]
+        with self.open('stdio',*common) as one, self.open('stdio',*common) as two:
+            run = one.call('pm_propose',plan=PLAN,confirm=True)
+            self.assertEqual(two.call('history'),[])
+            two.call('status',fail='session',id=run['id'])
+        args = [*common,'--profile','paired']
+        with self.open('stdio',*args) as one:
+            row = one.call('pm_propose',plan=PLAN,confirm=True)
+        with self.open('stdio',*args) as reopened:
+            self.assertEqual(reopened.call('pm_context')['historyScope'],'profile')
+            self.assertEqual(reopened.call('history')[0]['id'],row['id'])
+        with self.open('claude',*args) as other:
+            self.assertEqual(other.call('history'),[])
+        with self.open('stdio',*common,'--profile','other') as other:
+            self.assertEqual(other.call('history'),[])
+
+    def test_generated_profile(self):
+        out = self.base/'profile build'
+        elsewhere = self.base/'another'
+        elsewhere.mkdir()
+        subprocess.run([*self.builder,'all',out,'--workspace',self.project,'--profile','team-1'],
+                       check=True,stdout=subprocess.PIPE,env=self.env,cwd=self.base,timeout=25)
+        for host in HARNESSES:
+            with self.subTest(host=host):
+                cmd = command(out/host,host)
+                self.assertEqual(Path(cmd[5]).resolve(),out/host/'src/server.py')
+                self.assertEqual(cmd[6:],['--harness',host,'--root',str(self.project),'--profile','team-1'])
+                if host in ('opencode','vscode'):
+                    self.assertEqual(cmd,command(out/host,host,legacy=True))
+                with self.open(host,argv=cmd) as peer:
+                    self.assertEqual(peer.call('pm_context')['historyScope'],'profile')
+                    row = peer.call('pm_propose',plan=PLAN,confirm=True)
+                with self.open(host,argv=cmd) as reopened:
+                    self.assertEqual(reopened.call('history')[0]['id'],row['id'])
+                cmd[9] = str(elsewhere)
+                with self.open(host,argv=cmd) as other:
+                    self.assertEqual(other.call('history'),[])
+
+    def test_reject_unsafe_settings(self):
+        for dest,extra in [(self.out,[]),(self.project/'bad',[]),(self.base/'invalid',['--profile','../a'])]:
+            result = subprocess.run([*self.builder,'claude',dest,'--workspace',self.project,*extra],
+                                    cwd=self.base,env=self.env,capture_output=True,timeout=10)
+            self.assertNotEqual(result.returncode,0)
+        for args in (['--store',str(self.project/'nested')],['--profile','bad/path'],
+                     ['--plugin'],['--root','.'],['--root',str(self.out/'stdio')]):
+            cmd=command(self.out/'stdio','stdio')
+            r = subprocess.run([*cmd,*args],env=self.env,cwd=self.base,input=b'',capture_output=True,timeout=10)
+            self.assertNotEqual(r.returncode,0)
+        self.assertFalse((self.project/'nested').exists())
+
+    def test_malformed_input(self):
+        with self.open('stdio') as peer:
+            for msg,err in [('null',-32600),('[]',-32600),('{',-32700),
+                            ('{"id":51,"method":"tools/list","params":[]}',-32602)]:
+                peer.process.stdin.write(msg+'\n')
+                peer.process.stdin.flush()
+                reply = json.loads(peer.process.stdout.readline())
+                self.assertEqual(reply['error']['code'],err)
+            self.assertEqual(peer.rpc('ping'),{})
+            self.assertEqual(peer.rpc('initialize',dict(protocolVersion='unknown'))['protocolVersion'],'2025-11-25')
+
+
+if __name__=='__main__':
+    unittest.main()

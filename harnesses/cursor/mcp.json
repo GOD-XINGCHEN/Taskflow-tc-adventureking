@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "taskflow": {
+      "command": "@PYTHON@",
+      "args": [
+        "-I",
+        "-B",
+        "-X",
+        "utf8",
+        "${CURSOR_PLUGIN_ROOT}/src/server.py",
+        "--harness",
+        "cursor",
+        "--root",
+        "@WORKSPACE@"
+      ]
+    }
+  }
+}

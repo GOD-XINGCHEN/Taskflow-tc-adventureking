@@ -32,6 +32,10 @@
 
 开发版可以沿用 Codex 或 DSH 的原账本，也支持将已结束的会话迁往另一宿主或项目路径。参见[预检、冲突处理与迁移命令](docs/migration.md)。现有发行包仍使用原有配置。
 
+## 其他宿主
+
+开发版可在本地生成 Claude Code、Gemini CLI、GitHub Copilot CLI、Cursor 插件，以及 OpenCode、VS Code 和通用 stdio 配置。参见[支持范围、生成命令和会话隔离](docs/harnesses.md)。生成器不会改动已安装的宿主。
+
 ## 仅在 DSH 中安装
 
 需要 DSH ≥ 0.3.0-rc.3、可从 PATH 启动的 Python 3.13+。在已初始化的桌面配置中安装。打开插件管理，添加 `dsh-taskflow-local@1.1.6`，或执行
@@ -87,7 +91,7 @@ DSH 用户只需前两步，然后用 `dsh plugin --profile desktop add` 加上�
 
 ## 开发与复核
 
-新插件共用 `p1/codex/plugins/taskflow/src`，DSH 适配位于 `windows/pack/dsh`。其余旧版 p1 代码仅供历史参考。在仓库根目录使用 Python 3.13 和 Node.js 24 执行
+各宿主共用 `p1/codex/plugins/taskflow/src`，DSH 适配位于 `windows/pack/dsh`，其他插件模板位于 `harnesses`。在仓库根目录使用 Python 3.13 和 Node.js 24 执行
 
 ```powershell
 python -B tests/manager24.py

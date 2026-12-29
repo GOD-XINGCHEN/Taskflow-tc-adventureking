@@ -40,6 +40,8 @@ try{
  const modelPrompt=JSON.parse(readFileSync(join(plugin,'windows/pack/dsh/tools.json'),'utf8'))
    .find(tool=>tool.name==='taskflow_pm_context').description.split('\n')[0]
  assert.ok(modelPrompt.includes('主动询问一次模型授权'))
+ assert.match(tools.get('taskflow_open').description,/先查 taskflow_pm_context 并询问模型授权/)
+ assert.match(tools.get('taskflow_pm_propose').description,/禁止调用额外模型时传 confirm=true/)
  for(const op of ['pm_context','pm_start','pm_propose']){
    assert.ok(tools.get('taskflow_'+op).description.includes(modelPrompt),op)
  }
