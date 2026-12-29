@@ -36,7 +36,7 @@
 
 ## 其他宿主
 
-开发版可在本地生成 Claude Code、Gemini CLI、GitHub Copilot CLI、Cursor 插件，以及 OpenCode、VS Code 和通用 stdio 配置。参见[支持范围、生成命令和会话隔离](docs/harnesses.md)。生成器不会改动已安装的宿主。
+开发版可为 QCoder、Qoder、Kimi Code、WorkBuddy、CodeBuddy、Qwen Code、TRAE 等宿主生成本地插件或 MCP 配置。运行 `python -I -B tools/build_harness.py --list` 可查看 28 个入口及其配置文件名。参见[支持范围、生成命令和会话隔离](docs/harnesses.md)。生成器不会改动已安装的宿主。
 
 ## 仅在 DSH 中安装
 

@@ -11,7 +11,7 @@
         "utf8",
         "${PLUGIN_ROOT}/src/server.py",
         "--harness",
-        "copilot",
+        "@HARNESS@",
         "--root",
         "@WORKSPACE@"
       ]

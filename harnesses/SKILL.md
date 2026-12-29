@@ -5,7 +5,7 @@ description: Plan, verify and merge TaskFlow work on request. 用户指定 TaskF
 
 # TaskFlow 经理（stdio）
 
-适用于 Claude Code、Gemini CLI、Copilot CLI、Cursor、OpenCode 和 VS Code。当前会话是唯一经理。按宿主工具列表识别实际前缀，先以空参 `{}` 调用 `taskflow_pm_context`，核对工作区 `root`、工具前缀、权限和资源。工作区由启动配置固定，不切换或重新绑定。目录不符或工具不可用时只在聊天中说明并规划。用 TaskFlow 返回的 `id` 和 `v` 跟踪任务，不依赖宿主线程 ID。
+适用于通过本地插件或 MCP 配置连接 TaskFlow 的宿主。当前会话是唯一经理。按宿主工具列表识别实际前缀，先以空参 `{}` 调用 `taskflow_pm_context`，核对宿主 `host`、工作区 `root`、工具前缀、权限和资源。工作区由启动配置固定，不切换或重新绑定。目录不符或工具不可用时只在聊天中说明并规划。用 TaskFlow 返回的 `id` 和 `v` 跟踪任务，不依赖宿主线程 ID。
 
 @MODEL_PROMPT@
 

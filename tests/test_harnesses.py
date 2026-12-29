@@ -8,16 +8,20 @@ import sys
 import tempfile
 from threading import Timer
 import unittest
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT/'p1/codex/plugins/taskflow/src'
 sys.path.insert(0,str(SRC))
 from server import MODEL_PROMPT, VERSION
-from deployment import HARNESSES
+from deployment import HARNESSES, PLUGIN_HOSTS
 
 PLAN = json.loads((ROOT/'tests/fixtures/harness-plan.json').read_bytes())
 VARIABLES = dict(claude='CLAUDE_PLUGIN_ROOT',gemini='extensionPath',
-                 copilot='PLUGIN_ROOT',cursor='CURSOR_PLUGIN_ROOT')
+                 copilot='PLUGIN_ROOT',cursor='CURSOR_PLUGIN_ROOT',
+                 qoder='QODER_PLUGIN_ROOT',workbuddy='CODEBUDDY_PLUGIN_ROOT',
+                 codebuddy='CODEBUDDY_PLUGIN_ROOT',qwen='extensionPath',
+                 antigravity='PLUGIN_ROOT',openclaw='PLUGIN_ROOT')
 
 
 def config(path):
@@ -38,18 +42,35 @@ class ManagerGuidance(unittest.TestCase):
 
 
 def command(folder, host, legacy=False):
+    if host=='kilocode' and not legacy:
+        local = config(folder/'.kilo/kilo.jsonc')['mcp']['taskflow']
+        assert local['type']=='local'
+        return local['command']
     if host=='opencode':
         value = config(folder/('opencode-v1.json' if legacy else 'opencode.json'))['mcp']
         server = (value if legacy else value['servers'])['taskflow']
         assert server['type']=='local'
         return server['command']
-    if host=='vscode' and legacy:
+    if host=='zed':
+        server = config(folder/'settings.json')['context_servers']['taskflow']
+    elif host=='vscode' and legacy:
         server = config(folder/'.vscode/mcp.json')['servers']['taskflow']
     else:
-        name = dict(claude='.claude-plugin/plugin.json',gemini='gemini-extension.json',
-                    vscode='.mcp.json').get(host,'mcp.json')
+        name = {'claude':'.claude-plugin/plugin.json','gemini':'gemini-extension.json',
+                'vscode':'.mcp.json','qoder':'.mcp.json','kimi':'kimi.plugin.json',
+                'qwen':'qwen-extension.json','qcoder':'.kiro/settings/mcp.json',
+                'kiro':'.kiro/settings/mcp.json','qoder-cn':'.qoder-cn/mcp.json',
+                'droid':'.factory/mcp.json','continue':'.continue/mcpServers/mcp.json',
+                'comate':'.comate/mcp.json','devin':'.devin/mcp_config.json',
+                'kilocode':'.kilocode/mcp.json','roo':'.roo/mcp.json',
+                'claude-desktop':'claude_desktop_config.json','cline':'cline_mcp_settings.json',
+                'windsurf':'mcp_config.json','antigravity':'mcp_config.json'}.get(host,'mcp.json')
         server = config(folder/name)['mcpServers']['taskflow']
     argv = [server['command'],*server['args']]
+    if host=='kimi':
+        assert server['cwd']=='./' and argv[5]=='./src/server.py'
+        # Model the host's cwd. test_host_relocation also runs the raw command.
+        argv[5] = str(folder/argv[5])
     if host in VARIABLES:
         variable = '$'+'{'+VARIABLES[host]+'}'
         assert variable in argv[5]
@@ -106,11 +127,11 @@ class Harness(unittest.TestCase):
                        stdout=subprocess.PIPE,env=cls.env,cwd=cls.base,timeout=25)
 
     @contextmanager
-    def open(self, host, *extra, legacy=False, argv=None):
+    def open(self, host, *extra, legacy=False, argv=None, timeout=35):
         cmd = argv or command(self.out/host,host,legacy)
         with subprocess.Popen([*cmd,*extra],stdin=-1,stdout=-1,encoding='utf8',
                               cwd=self.base,env=self.env) as process:
-            timer = Timer(35,process.kill)
+            timer = Timer(timeout,process.kill)
             timer.start()
             try:
                 peer = Peer(process)
@@ -138,7 +159,7 @@ class Harness(unittest.TestCase):
             self.assertEqual(cmd[1:5],['-I','-B','-X','utf8'])
             self.assertEqual(Path(cmd[5]).resolve(),folder/'src/server.py')
             self.assertEqual(cmd[6:],['--harness',host,'--root',str(self.project)])
-            if host in ('opencode','vscode'):
+            if host in ('opencode','vscode','kilocode'):
                 self.assertEqual(cmd,command(folder,host,legacy=True))
         for host,name in [('claude','.claude-plugin/plugin.json'),('cursor','.cursor-plugin/plugin.json'),
                           ('copilot','plugin.json'),('gemini','gemini-extension.json')]:
@@ -152,6 +173,57 @@ class Harness(unittest.TestCase):
             self.assertEqual(config(copilot/(name+'.json'))['$schema'],
                              'https://agent-plugins.org/schemas/1.0.0/'+name+'.schema.json')
         self.assertFalse(Path(command(copilot,'copilot')[0]).is_absolute())
+
+    def test_list_matches_generated_targets(self):
+        before = set(self.base.iterdir())
+        result = subprocess.run([*self.builder,'--list'],env=self.env,cwd=self.base,
+                                capture_output=True,check=True,timeout=10)
+        self.assertEqual(before,set(self.base.iterdir()))
+        catalog = json.loads(result.stdout)
+        self.assertEqual([item['id'] for item in catalog],list(HARNESSES))
+        self.assertEqual(len(set(HARNESSES)),len(HARNESSES))
+        self.assertEqual([item['id'] for item in catalog if item['kind']=='plugin'],list(PLUGIN_HOSTS))
+        for item in catalog:
+            folder = self.out/item['id']
+            self.assertTrue((folder/item['entry']).is_file())
+            self.assertIn(item['entry'],(folder/'README.md').read_text('utf8'))
+        self.assertNotEqual(command(self.out/'qcoder','qcoder'),command(self.out/'kiro','kiro'))
+
+    def test_plugin_archives(self):
+        for host in PLUGIN_HOSTS:
+            with self.subTest(host=host):
+                dest = self.base/(host+'.zip')
+                args = [*self.builder,host,dest,'--zip','--workspace',self.project,'--profile','sample']
+                build = subprocess.run(args,env=self.env,cwd=self.base,capture_output=True,
+                                       check=True,timeout=25)
+                self.assertEqual(json.loads(build.stdout),dict(archives=[str(dest)]))
+                with zipfile.ZipFile(dest) as archive:
+                    self.assertIsNone(archive.testzip())
+                    paths = set(archive.namelist())
+                    self.assertTrue({'src/server.py','skills/taskflow/SKILL.md','README.md'} <= paths)
+                    self.assertFalse(any(name.startswith(('.kimi/','.kimi-code/','.codebuddy/','.workbuddy/'))
+                                         or name.startswith('/') or '..' in name.split('/') for name in paths))
+                    self.assertIn(MODEL_PROMPT,archive.read('skills/taskflow/SKILL.md').decode())
+                    self.assertNotIn(str(dest).encode(),archive.read('README.md'))
+                    extracted = self.base/('installed '+host)
+                    archive.extractall(extracted)
+                cmd = command(extracted,host)
+                self.assertEqual(Path(cmd[5]).resolve(),extracted/'src/server.py')
+                self.assertEqual(cmd[6:],['--harness',host,'--root',str(self.project),'--profile','sample'])
+                with self.open(host,argv=cmd) as peer:
+                    self.assertEqual(peer.call('pm_context')['host'],host)
+                original = dest.read_bytes()
+                self.assertNotEqual(subprocess.run(args,env=self.env,cwd=self.base,
+                                    capture_output=True,timeout=10).returncode,0)
+                self.assertEqual(original,dest.read_bytes())
+
+    def test_reject_nonportable_archive(self):
+        for host,name in (('all','all.zip'),('qcoder','qcoder.zip'),('kimi','no_extension')):
+            dest = self.base/name
+            result = subprocess.run([*self.builder,host,dest,'--zip','--workspace',self.project],
+                                    cwd=self.base,env=self.env,capture_output=True,timeout=10)
+            self.assertNotEqual(result.returncode,0)
+            self.assertFalse(dest.exists())
 
     def test_stdio(self):
         for host in HARNESSES:
@@ -271,7 +343,7 @@ class Harness(unittest.TestCase):
                 cmd = command(out/host,host)
                 self.assertEqual(Path(cmd[5]).resolve(),out/host/'src/server.py')
                 self.assertEqual(cmd[6:],['--harness',host,'--root',str(self.project),'--profile','team-1'])
-                if host in ('opencode','vscode'):
+                if host in ('opencode','vscode','kilocode'):
                     self.assertEqual(cmd,command(out/host,host,legacy=True))
                 with self.open(host,argv=cmd) as peer:
                     self.assertEqual(peer.call('pm_context')['historyScope'],'profile')

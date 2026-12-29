@@ -2,7 +2,7 @@
 
 The development branch supports [per-node Skills and plugin access](docs/node-plugins.md). Select existing Markdown skills, allow specific local MCP tools or request a tool through the current host. Access is off by default and requires separate consent and plan approval. Discovery runs offline.
 
-Generate private [plugins and MCP configurations](docs/harnesses.md) for Claude Code, Gemini CLI, GitHub Copilot CLI, Cursor, OpenCode, VS Code and generic stdio clients with `python3 -I -B tools/build_harness.py all /path/to/new-output --workspace /path/to/project`. Use separate directories. Local builds contain machine-specific paths. History defaults to the server process. An explicit `--profile` shares history only within a host and project.
+Run `python3 -I -B tools/build_harness.py --list` to see the 28 [plugin and MCP targets](docs/harnesses.md), including QCoder, Qoder, Kimi Code, WorkBuddy, CodeBuddy, Qwen Code and TRAE. Build one with `python3 -I -B tools/build_harness.py kimi /path/to/new-output --workspace /path/to/project`. Replace `kimi` with `all` for separate directories. Local builds contain machine-specific paths. History defaults to the server process. An explicit `--profile` shares history only within a host and project.
 
 The published 1.1.6 release targets Windows x64. For Linux or macOS use the [development build and test guide](docs/platforms.md). The manager prompt asks once per new task about model access, concurrency and usage unless the user has already made a choice. Explicit session-wide consent applies only in the current session. New sessions ask again.
 

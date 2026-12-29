@@ -12,13 +12,45 @@ _MAX_BYTES = 512 * 1024
 _MAX_ENTRIES = 512
 _MAX_ARGS = 128
 
+_BUDDY_ROOT = "${CODEBUDDY_PLUGIN_ROOT}"
+
 # Priority also determines which root placeholder belongs to a shared MCP file.
 _MANIFESTS = (
     ("codex", ".codex-plugin/plugin.json", "${CODEX_PLUGIN_ROOT}"),
     ("claude", ".claude-plugin/plugin.json", "${CLAUDE_PLUGIN_ROOT}"),
     ("cursor", ".cursor-plugin/plugin.json", "${CURSOR_PLUGIN_ROOT}"),
     ("gemini", "gemini-extension.json", "${extensionPath}"),
+    ("qoder", ".qoder-plugin/plugin.json", "${QODER_PLUGIN_ROOT}"),
+    ("codebuddy", ".codebuddy-plugin/plugin.json", _BUDDY_ROOT),
+    ("workbuddy", ".workbuddy-plugin/plugin.json", _BUDDY_ROOT),
+    ("kimi", "kimi.plugin.json", None),
+    ("kimi", ".kimi-plugin/plugin.json", None),
+    ("qwen", "qwen-extension.json", "${extensionPath}"),
+    ("antigravity", ".antigravity-plugin/plugin.json", "${PLUGIN_ROOT}"),
     ("agent-plugins", "plugin.json", "${PLUGIN_ROOT}"),
+)
+
+# Settings files can contain unrelated configuration. Only read mcpServers.
+_MCP_SETTINGS = (
+    (".kiro/settings/mcp.json", "kiro", None),
+    (".qoder/settings.json", "qoder", None),
+    (".qoder/settings.local.json", "qoder", None),
+    (".qoder-cn/mcp.json", "qoder-cn", None),
+    (".workbuddy/mcp.json", "workbuddy", _BUDDY_ROOT),
+    (".codebuddy/mcp.json", "codebuddy", _BUDDY_ROOT),
+    (".kimi-code/mcp.json", "kimi", None),
+    (".kimi/mcp.json", "kimi", None),
+    (".qwen/settings.json", "qwen", "${extensionPath}"),
+    (".factory/mcp.json", "droid", None),
+    (".comate/mcp.json", "comate", None),
+    (".continue/mcpServers/mcp.json", "continue", None),
+    (".devin/mcp_config.json", "devin", None),
+    (".agents/mcp_config.json", "antigravity", None),
+    (".roo/mcp.json", "roo", None),
+    (".kilocode/mcp.json", "kilocode", None),
+    ("mcp_config.json", "windsurf", None),
+    ("cline_mcp_settings.json", "cline", None),
+    ("claude_desktop_config.json", "claude-desktop", None),
 )
 
 _UNSAFE = re.compile(
@@ -102,9 +134,13 @@ def _read(path):
     if len(data) > _MAX_BYTES:
         raise ValueError
     text = data.decode("utf-8-sig")
+    # Some fresh Antigravity profiles contain an empty placeholder. This is
+    # not a manifest and must not hide the other skills in the same folder.
+    if path.name=='mcp_config.json' and not text.strip():
+        return {}
     if path.suffix == '.toml':
         return tomllib.loads(text)
-    if path.name in ('opencode.json','opencode.jsonc') or path.parent.name=='.vscode':
+    if path.suffix=='.jsonc' or path.name in ('opencode.json','kilo.json','settings.json') or path.parent.name=='.vscode':
         text = _jsonc(text)
     doc = json.loads(text, object_pairs_hook=_object)
     if not isinstance(doc, dict):
@@ -115,6 +151,9 @@ def _read(path):
 def _argument(value, root, token):
     if not isinstance(value, str) or len(value) > 8192:
         raise ValueError
+    if token == _BUDDY_ROOT:
+        # Normalize the alias before checking paths or expanding the trusted root.
+        value = value.replace("${PLUGIN_ROOT}", token)
     check = value.replace(token, ".") if token else value
     if _UNSAFE.search(check):
         raise ValueError
@@ -188,19 +227,43 @@ def _inspect(folder):
             else:
                 servers[key] = server
 
+    # Apply the same format restrictions when a manifest references a settings file.
+    settings = {root / relative: kind for relative, kind, _ in _MCP_SETTINGS}
+    if root.parent.name=='.kiro' and root.name=='settings':
+        settings[root/'mcp.json'] = 'kiro'
+
     def read_servers(path, placeholder):
         doc = _read(path)
-        collect(doc.get("mcpServers", doc.get("servers", {k:v for k,v in doc.items() if k!="$schema"})), placeholder)
+        kind = settings.get(path)
+        if kind is None:
+            collect(doc.get("mcpServers", doc.get("servers", {
+                k: v for k, v in doc.items() if k != "$schema"
+            })), placeholder)
+            return
+
+        mapping = doc.get("mcpServers", {})
+        if not isinstance(mapping, dict):
+            raise ValueError
+        if kind == "kiro":
+            # Only QCoder's explicit stdio marker is equivalent to Kiro's default.
+            # Leave any other transport in place for the field allowlist to reject.
+            for spec in mapping.values():
+                if isinstance(spec, dict) and spec.get("transport") == "stdio":
+                    kind = "qcoder"
+                    del spec["transport"]
+        collect(mapping, placeholder)
+        return kind
 
     referenced = set()
     for kind, relative, placeholder in _MANIFESTS:
         path = _candidate(root, relative)
         if path is None:
             continue
+        manifest = _read(path)
+        if kind=='agent-plugins' and manifest.get('$schema')=='https://antigravity.google/schemas/v1/plugin.json':
+            kind = 'antigravity'
         if not host:
             host, token = kind, placeholder
-        manifest = _read(path)
-        if kind==host:
             name = manifest.get("name", name)
         if not isinstance(name, str) or not name.strip() or len(name) > 256:
             raise ValueError
@@ -223,20 +286,46 @@ def _inspect(folder):
             host = host or 'codex'
             collect(_read(config).get('mcp_servers',{}))
 
+    for relative in ('settings.json','settings.local.json','.zed/settings.json'):
+        if relative=='settings.local.json' and root.name!='.qoder':
+            continue
+        config = _candidate(root,relative)
+        if config is None or config in referenced:
+            continue
+        doc = _read(config)
+        if root.name in ('.qwen','.qoder') and relative!='.zed/settings.json':
+            host = host or root.name[1:]
+            collect(doc.get('mcpServers',{}))
+        elif 'context_servers' in doc:
+            host = host or 'zed'
+            collect(doc['context_servers'])
+
     for relative, kind in (
         (".mcp.json", "mcp"), ("mcp.json", "mcp"),
         (".vscode/mcp.json", "vscode"), ("opencode.json", "opencode"), ("opencode.jsonc", "opencode"),
+        ("kilo.json", "kilocode"), ("kilo.jsonc", "kilocode"),
+        (".kilo/kilo.json", "kilocode"), (".kilo/kilo.jsonc", "kilocode"),
     ):
         path = _candidate(root, relative)
         if path is None or path in referenced:
             continue
-        host = host or kind
-        if kind == "opencode":
+        if kind in ("opencode","kilocode"):
+            host = host or kind
             mcp = _read(path).get("mcp", {})
             collect(mcp["servers"] if isinstance(mcp,dict) and isinstance(mcp.get("servers"),dict)
                     and "command" not in mcp["servers"] else mcp, opencode=True)
         else:
-            read_servers(path, token if kind == "mcp" else None)
+            detected = read_servers(path, token if kind == "mcp" else None)
+            host = host or detected or kind
+
+    for relative, _, placeholder in _MCP_SETTINGS:
+        path = _candidate(root, relative)
+        if path is None or path in referenced:
+            continue
+        if relative=="mcp_config.json" and host=="antigravity":
+            placeholder = token
+        kind = read_servers(path, placeholder)
+        host = host or kind
 
     if _candidate(root,"SKILL.md") is not None:
         skills[root.name] = "SKILL.md"

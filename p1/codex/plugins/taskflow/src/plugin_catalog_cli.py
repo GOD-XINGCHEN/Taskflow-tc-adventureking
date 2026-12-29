@@ -15,16 +15,29 @@ from plugin_scan import inspect_package
 
 def installed(home):
     # Only conventional user-level locations. No project or whole-home traversal.
-    codex = Path(os.getenv('CODEX_HOME') or home/'.codex')
-    if not codex.is_absolute():
-        codex = home/'.codex'
-    for folder in (codex,home/'.agents',home/'.claude',home/'.cursor',home/'.gemini',
-                   home/'.copilot',home/'.config/opencode',home/'.config/agents'):
-        if folder.is_dir() and sandbox._safe(folder):
+    def configured(key,default):
+        root = Path(os.getenv(key) or default)
+        return root if root.is_absolute() and root != Path(root.anchor) and not str(root).startswith(
+            ('\\\\','//')) and '..' not in root.parts else default
+
+    codex = configured('CODEX_HOME',home/'.codex')
+    kimi = configured('KIMI_CODE_HOME',home/'.kimi-code')
+    config = configured('XDG_CONFIG_HOME',home/'.config')
+    folders = (codex,kimi,*(home/p for p in (
+        '.agents','.claude','.cursor','.gemini','.gemini/config','.copilot','.kimi',
+        '.workbuddy','.codebuddy','.qoder','.qoder-cn','.qwen','.kiro','.kiro/settings',
+        '.trae','.windsurf','.codeium/windsurf','.devin','.factory','.roo','.kilocode',
+        '.kilo','.comate','.continue/mcpServers','.cline/data/settings')),
+        *(config/p for p in ('opencode','agents','kilo','devin','zed')))
+    for folder in dict.fromkeys(folders):
+        if sandbox._safe(folder) and folder.is_dir():
             yield folder
     for root,levels in ((codex/'plugins/cache',3),(home/'.claude/plugins/cache',3),
-                        (home/'.gemini/extensions',1)):
-        if not root.is_dir() or not sandbox._safe(root):
+                        (home/'.codebuddy/plugins/cache',3),(home/'.workbuddy/plugins/cache',3),
+                        (home/'.qoder/plugins/cache',3),(home/'.qwen/extensions',1),
+                        (home/'.gemini/config/plugins',1),(home/'.gemini/extensions',1),
+                        (kimi/'plugins',1)):
+        if not sandbox._safe(root) or not root.is_dir():
             continue
         pending = [(root,levels)]
         budget = 512

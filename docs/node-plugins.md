@@ -19,7 +19,9 @@ python -I -B -X utf8 p1/codex/plugins/taskflow/src/plugin_catalog_cli.py scan --
 python -I -B -X utf8 p1/codex/plugins/taskflow/src/plugin_catalog_cli.py scan "/path/to/trusted-plugin"
 ```
 
-扫描只读本机目录及清单，列出包路径、技能名、服务名和不支持的条目。它不会安装软件、启动工具或授权访问。可直接指定插件根目录或一个技能目录。识别 Codex、Claude Code、Cursor、Gemini CLI 和 Agent Plugins 清单，以及 `.mcp.json`、`mcp.json`、`.codex/config.toml`、`.vscode/mcp.json`、`opencode.json[c]`、`skills/<名称>/SKILL.md` 和 `commands/*.md`。自定义安装目录请显式传入。扫描结果仍需通过登记和读取检查。
+扫描只读本机目录及清单，列出包路径、技能名、服务名和不支持的条目。它不会安装软件、启动工具或授权访问。可直接指定插件根目录或一个技能目录。支持 Codex、Claude Code、Cursor、Gemini CLI、Qoder、Kimi、WorkBuddy、CodeBuddy、Qwen Code 和 Agent Plugins 的清单，以及常用 JSON MCP 配置、`.codex/config.toml`、`skills/<名称>/SKILL.md` 和 `commands/*.md`。自定义安装目录请显式传入。扫描结果仍需通过登记和读取检查。
+
+例如，使用 `scan "/path/to/an-installed-workbuddy-plugin"` 查看已解压的本地插件。使用 `scan --installed` 会查看常见的用户级目录，包括 `~/.qoder`、`~/.kimi-code`、`~/.kimi`、`~/.workbuddy` 和 `~/.codebuddy`。也可以显式传入项目根目录查看 QCoder 的 `.kiro/settings/mcp.json`。不会自动扫描全部项目。若包要求指定工作目录、鉴权或远程服务，直接登记可能被拒绝。需要时在已授权的主会话使用代调。
 
 假设可信包具有 `style-guide` 技能和名为 `docs` 的本地 MCP 服务，该服务已知有 `lookup` 工具。核对程序、固定启动参数和工具用途后，从该包选择所需项。只需要技能或工具时删去另一个选项。
 

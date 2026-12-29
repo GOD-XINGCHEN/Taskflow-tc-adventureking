@@ -6,7 +6,14 @@ import sys
 import uuid
 
 
-HARNESSES = ('claude','gemini','copilot','cursor','opencode','vscode','stdio')
+# Stable IDs double as local store names and history namespaces. Even clients
+# that read the same config format must not inherit each other's approvals.
+PLUGIN_HOSTS = ('claude','gemini','copilot','cursor','qoder','kimi','workbuddy',
+                'codebuddy','qwen','antigravity','openclaw')
+CONFIG_HOSTS = ('opencode','vscode','qcoder','qoder-cn','kiro','cline','windsurf',
+                'trae','roo','kilocode','claude-desktop','droid','zed','continue',
+                'comate','devin','stdio')
+HARNESSES = PLUGIN_HOSTS + CONFIG_HOSTS
 
 
 def valid_profile(value):
