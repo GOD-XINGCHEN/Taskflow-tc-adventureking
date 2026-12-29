@@ -1,4 +1,5 @@
-import os,sys,sqlite3,json,uuid,time,subprocess,threading,contextlib,base64
+import os,sys,sqlite3,json,uuid,time,subprocess,threading,contextlib,base64,ntpath
+from deployment import private_directory
 from pathlib import Path
 from planner import need,Refusal,check,digest,dump,decide,available,amount,re
 from unit import run,execute
@@ -11,7 +12,7 @@ def uid():return uuid.uuid4().hex
 def clock():return time.time()
 def note(s,event,**extra):s['events'].append(dict(at=clock(),v=s['v'],event=event,**extra))
 def clean(root,key):
-    need(isinstance(key,str) and len(key)<=220 and not os.path.isreserved(key),'path')
+    need(isinstance(key,str) and len(key)<=220 and not ntpath.isreserved(key),'path')
     f=root
     for part in key.split('/'):
         need(re.fullmatch(r'[\w .@()+-]+',part) and part.strip()==part and not part.endswith('.') and not re.match(r'(?i)^(con|aux|prn|nul|com\d|lpt\d)(\.|$)',part),'path')
@@ -292,6 +293,22 @@ class LeaseCancel(threading.Event):
         return super().wait(timeout) or self.is_set()
 
 
+def enable_wal(db):
+    # Two first-openers can both hold read locks while upgrading the journal.
+    # SQLite skips its busy handler for that lock upgrade to avoid deadlock.
+    deadline=time.monotonic()+30
+    delay=.005
+    while True:
+        try:
+            mode=db.execute('PRAGMA journal_mode=WAL').fetchone()[0]
+            need(mode=='wal','wal_unavailable')
+            return
+        except sqlite3.OperationalError as exc:
+            if getattr(exc,'sqlite_errorcode',0)&255!=sqlite3.SQLITE_BUSY or time.monotonic()>=deadline:
+                raise
+            time.sleep(delay)
+            delay=min(.2,delay*2)
+
 class Engine:
     host=None  # Embedded simulations may omit the host constructor.
     def __init__(self,root,store,session,*,host=None):
@@ -302,11 +319,11 @@ class Engine:
             need(not Path(os.environ['TF_TEST_ROOT']).resolve().is_relative_to(self.root),'test_scope')
         need(session and not self.store.is_relative_to(self.root),'session_or_store')
         need(not self.root.is_relative_to(self.store),'session_or_store')
-        self.store.mkdir(parents=True,exist_ok=True)
+        private_directory(self.store)
         self.session=digest([session,str(self.root)])
         self.db=self.store/'ledger.db'
         with self.connection() as db:
-            db.execute('PRAGMA journal_mode=WAL').fetchone()
+            enable_wal(db)
         self._cancels: dict[str, threading.Event]={}
         self._cancel_lock=threading.Lock()
         self.owner=uid()
@@ -747,7 +764,11 @@ class Engine:
                     payload=workspace.prepare(self.store,cwd,n,job) if ws else job
                     env={k:v for k,v in os.environ.items() if k.upper() in ('SYSTEMROOT','WINDIR','SYSTEMDRIVE','COMSPEC','PATHEXT','PROGRAMFILES','PROGRAMDATA')}
                     if ws:
-                        env.update(TEMP=str(cwd),TMP=str(cwd),PATH=str(Path(env['SystemRoot'])/'System32') if 'SystemRoot' in env else str(Path(os.environ['SYSTEMROOT'])/'System32'))
+                        env.update(TEMP=str(cwd),TMP=str(cwd))
+                        if os.name=='nt':
+                            env['PATH']=str(Path(os.environ['SYSTEMROOT'])/'System32')
+                        else:
+                            env.update(TMPDIR=str(cwd),HOME=str(cwd),PATH=os.defpath)
                         if payload['exe']:
                             env.update({k:v for k,v in os.environ.items() if k.upper() in ('USERPROFILE','LOCALAPPDATA','APPDATA','PATH')})
                     script='work_runner.py' if ws else 'unit.py'

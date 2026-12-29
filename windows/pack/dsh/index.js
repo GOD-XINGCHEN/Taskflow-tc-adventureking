@@ -106,18 +106,30 @@ const load=f=>JSON.parse(readFileSync(resolve(local,f),'utf8'))
 const portable=existsSync(resolve(local,'runtime.json'))
 const runtime=resolve(local,'../../../p1/codex/plugins/taskflow/src')
 const board=portable?resolve(local,existsSync(resolve(local,'board.html'))?'board.html':'../src/board.html'):resolve(runtime,'board.html')
-const allowed=new Set('SYSTEMROOT WINDIR SYSTEMDRIVE PATH PATHEXT COMSPEC PROGRAMFILES PROGRAMDATA USERPROFILE TEMP TMP LOCALAPPDATA APPDATA TF_ENABLE_MODEL TF_CHAT_PORT TF_CHAT_MODEL TF_CHAT_MODELS TF_CHAT_CATALOG TF_ENABLE_CODEX_WORKER TF_CODEX_BIN CODEX_HOME TF_ENABLE_AGENT_WORKER TF_AGENT_ENDPOINT TF_AGENT_MODEL TF_AGENT_MODELS TF_AGENT_API_KEY HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY SSL_CERT_FILE HOMEDRIVE HOMEPATH PROGRAMFILES(X86) TF_TEST_ROOT TASKFLOW_DSH_STORE'.split(' '))
+const allowed=new Set('SYSTEMROOT WINDIR SYSTEMDRIVE PATH PATHEXT COMSPEC PROGRAMFILES PROGRAMDATA USERPROFILE TEMP TMP LOCALAPPDATA APPDATA HOME XDG_DATA_HOME TMPDIR LANG LANGUAGE LC_ALL LC_CTYPE LC_MESSAGES TF_ENABLE_MODEL TF_CHAT_PORT TF_CHAT_MODEL TF_CHAT_MODELS TF_CHAT_CATALOG TF_ENABLE_CODEX_WORKER TF_CODEX_BIN CODEX_HOME TF_ENABLE_AGENT_WORKER TF_AGENT_ENDPOINT TF_AGENT_MODEL TF_AGENT_MODELS TF_AGENT_API_KEY HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY SSL_CERT_FILE HOMEDRIVE HOMEPATH PROGRAMFILES(X86) TF_TEST_ROOT TASKFLOW_DSH_STORE'.split(' '))
 const childCap=8
 const live=child=>child.exitCode===null&&child.signalCode===null&&!child.killed&&!child.stdin.destroyed
+function pythonCommand(){
+ const command=process.env.TASKFLOW_PYTHON
+ if(!command)return process.platform==='win32'?'python.exe':'python3'
+ if(!isAbsolute(command))throw Error('TASKFLOW_PYTHON 必须是 Python 解释器的绝对路径')
+ return command
+}
 function connect(session,workspace,trim,bridge){
  const {command,args}=portable?load('runtime.json'):{
-   command:'python.exe',args:['-I','-B','-X','utf8',resolve(runtime,'server.py'),'--plugin','--root',workspace]
+   command:pythonCommand(),args:['-I','-B','-X','utf8',resolve(runtime,'server.py'),'--plugin','--root',workspace]
  }
  const server=portable && args.find(a=>/(^|[\\/])server\.py$/i.test(a))
  const cwd=!portable?runtime:server?dirname(resolve(local,server)):existsSync(resolve(local,'../src'))?resolve(local,'../src'):local
  const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>allowed.has(key.toUpperCase())))
  Object.assign(env,bridge?.env)
- const child=spawn(command,[...args,'--session','dsh/'+session],{cwd,env,windowsHide:true,stdio:['pipe','pipe','ignore']})
+ function missingPython(err){
+    if(!portable&&err?.code==='ENOENT')return Error(`未找到 Python 解释器 ${command}。请将 Python 3.13+ 加入 PATH，或将 TASKFLOW_PYTHON 设为解释器的绝对路径。`,{cause:err})
+ }
+ let child
+ try{
+    child=spawn(command,[...args,'--session','dsh/'+session],{cwd,env,shell:false,windowsHide:true,stdio:['pipe','pipe','ignore']})
+ }catch(err){throw missingPython(err)??err}
  if(bridge)child.once('close',()=>bridge.close())
  let seq=0
  const activeRuns=new Set()
@@ -152,10 +164,14 @@ function connect(session,workspace,trim,bridge){
     }else if(typeof text!=='string')q.reject(Error('MCP 响应格式无效'))
     else {observeState(text);q.resolve(text)}
  })
- const finish=()=>{activeRuns.clear();for(const q of pending.values()){clearTimeout(q.timer);q.reject(Error('MCP 连接中断'))}pending.clear()}
- child.on('close',finish);child.on('error',finish);child.stdin.on('error',finish)
+ // A failed spawn can emit 'error' before the first MCP request is queued.
+ let launchError
+ const disconnected=()=>launchError??Error('MCP 连接中断')
+ const finish=()=>{activeRuns.clear();for(const q of pending.values()){clearTimeout(q.timer);q.reject(disconnected())}pending.clear()}
+ child.on('error',err=>{launchError=missingPython(err);finish()})
+ child.on('close',finish);child.stdin.on('error',finish)
  return {child,workspace,models:bridge?.models??[],withReviewer:bridge?.withReviewer,get inFlight(){return pending.size},get busy(){return pending.size>0||activeRuns.size>0},invoke(name,args){
-   if(!live(child))return Promise.reject(Error('MCP 连接中断'))
+   if(launchError||!live(child))return Promise.reject(disconnected())
    return new Promise((resolve,reject)=>{
     const id=++seq,timer=setTimeout(()=>{pending.delete(id);reject(Error('等待 MCP 超时'))},name==='taskflow_delivery'?490000:60000)
     pending.set(id,{timer,resolve,reject})
@@ -215,7 +231,7 @@ export function apply(ctx){
  let serial=0
  const descriptions={
    taskflow_open:'仅查看已有任务时打开当前会话的拓扑。新任务直接调用 taskflow_pm_propose。',
-   taskflow_pm_context:'需要确认可用模型、文件或历史时空参查询。拿到信息后用 taskflow_pm_propose 展示计划。',
+   taskflow_pm_context:'先空参查询可用模型、文件与历史。处理模型授权后再提交拓扑。',
    taskflow_pm_propose:'用户要求并行、分工、拓扑或任务包含多个可独立执行的部分时，先调用本工具生成右侧任务拓扑，不要只发文字计划。传 plan.nodes，每项写 id、seconds、needs、files、who、task。经理节点 who=manager；模型节点 who=worker，指定 provider 和已授权模型，需 plan.authorizeModels=true。明确依赖及输入。系统自动汇总所有终点做最终审核，交付报告为 output.md。默认自动审查并执行。空回复或拒绝按 recovery 调整方案继续，禁止重放被拒计划。只有用户要求手动确认时传 confirm=true。普通问答无需建图。',
    taskflow_pm_start:'已获直接执行授权时传 plan 启动并展示拓扑。默认规划用 taskflow_pm_propose。若返回 approval，按授权范围处理审批。',
    taskflow_approve:'主会话批准待执行的拓扑。用户在聊天中确认或已授权代批时，核对当前 id、v 后提交。仅适用于 Taskflow 计划审批。',
@@ -238,7 +254,10 @@ export function apply(ctx){
        const graph={...plan,required:['nodes'],properties:{...plan.properties,required:{type:'array',items:{type:'string'}},tests:{type:'array',items:{type:'object'}},nodes:{type:'array',minItems:1,items:node}}}
        parameters={type:'object',required:edit?['id','v','plan']:['plan'],properties:edit?{id,v,plan:graph,rebase,confirm:{type:'boolean'}}:{plan:graph,confirm:{type:'boolean'}}}
     }
-    ctx.tools.register({name:t.name,description:(descriptions[t.name]??t.description)+gate,parameters,host:'independent',timeoutMs:t.name==='taskflow_delivery'?495000:65000,
+    // Preserve the shared consent instruction when overriding the host-facing descriptions.
+    const consent=['taskflow_pm_context','taskflow_pm_start','taskflow_pm_propose'].includes(t.name)
+       ?t.description.split('\n',1)[0]+'\n':''
+    ctx.tools.register({name:t.name,description:consent+(descriptions[t.name]??t.description)+gate,parameters,host:'independent',timeoutMs:t.name==='taskflow_delivery'?495000:65000,
        output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
        async execute(args,exec){
           const s=exec.agent?.session

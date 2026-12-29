@@ -37,8 +37,16 @@ async function board(id,query){
  return JSON.parse(res.body)
 }
 try{
+ const modelPrompt=JSON.parse(readFileSync(join(plugin,'windows/pack/dsh/tools.json'),'utf8'))
+   .find(tool=>tool.name==='taskflow_pm_context').description.split('\n')[0]
+ assert.ok(modelPrompt.includes('主动询问一次模型授权'))
+ for(const op of ['pm_context','pm_start','pm_propose']){
+   assert.ok(tools.get('taskflow_'+op).description.includes(modelPrompt),op)
+ }
  assert.notDeepEqual(directoryId(a),directoryId(b))
- assert.deepEqual(directoryId((await call('one',a,'pm_context')).root),directoryId(a))
+ const context=await call('one',a,'pm_context')
+ assert.equal(context.modelPrompt,modelPrompt)
+ assert.deepEqual(directoryId(context.root),directoryId(a))
  assert.deepEqual(directoryId((await call('two',b,'pm_context')).root),directoryId(b))
  await assert.rejects(call('one',b,'pm_context'),/固定的 DSH 项目目录/)
  await assert.rejects(call('no-root',undefined,'pm_context'),/需要 DSH 项目目录/)

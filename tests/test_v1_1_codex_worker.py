@@ -1,4 +1,4 @@
-"""Real Windows process trees, simulated CLI. No model calls."""
+"""Real process trees, simulated CLI. No model calls."""
 import os
 from pathlib import Path
 import subprocess
@@ -114,8 +114,9 @@ class Test(unittest.TestCase):
         self.fail(str(s['attempts']))
 
     def test_discovery(self):
-        exe = self.base / 'codex.exe'
+        exe = self.base / ('codex.exe' if os.name=='nt' else 'codex')
         exe.touch()
+        exe.chmod(0o700)
         with patch.dict(os.environ, TF_ENABLE_CODEX_WORKER='0', TF_CODEX_BIN=str(exe)), \
                 patch.object(subprocess, 'run') as probe:
             self.assertEqual(discovery.codex_info()['reason'], 'disabled')

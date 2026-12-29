@@ -77,7 +77,11 @@ def run_codex(exe,cmd,write,meta,brief):
         try:proc.wait(4)
         except subprocess.TimeoutExpired:proc.kill();proc.wait()
 def execute(payload,meta):
-    contain()
+    if os.name=='nt':
+        contain()
+    else:
+        # A Windows app-server grant must never fall back to an unrestricted command.
+        need(not payload['exe'],'windows_sandbox_required')
     jobdir.mkdir()
     output=jobdir/'out';output.mkdir()
     data=payload['job']
@@ -106,11 +110,18 @@ def execute(payload,meta):
     if payload['exe']:
         brief='taskflow-'+hashlib.sha256(body).hexdigest()[:20]+' '+payload['task'][:300]
         raw=run_codex(payload['exe'],cmd,bool(payload['files']),meta,brief)
-    else:
+    elif os.name=='nt':
         proc=subprocess.Popen(cmd,cwd=jobdir,stdin=subprocess.DEVNULL,stdout=-1,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
         meta['toolPid']=proc.pid
         raw=proc.communicate(timeout=12)[0]
         need(not proc.returncode,'tool_exit')
+    else:
+        sys.path.insert(0,str(Path(__file__).resolve().parent))
+        from posix_tree import process_tree
+        with process_tree(cmd,cwd=jobdir,stdin=subprocess.DEVNULL,stdout=-1,stderr=subprocess.DEVNULL) as proc:
+            meta['toolPid']=proc.pid
+            raw=proc.communicate(timeout=12)[0]
+            need(not proc.returncode,'tool_exit')
     after=scan()
     need(all(after.get(k)==v for k,v in initial.items()),'tool_modified_inputs')
     need(set(after)-set(initial)=={'out/'+k for k in payload['files']},'tool_outputs')

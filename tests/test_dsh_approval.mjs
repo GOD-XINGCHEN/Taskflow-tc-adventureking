@@ -27,7 +27,7 @@ try{
  mkdirSync(root)
  cpSync(join(repo,'windows/pack/dsh'),cache,{recursive:true})
  copyFileSync(join(src,'board.html'),join(cache,'board.html'))
- const command=execFileSync('python',['-B','-X','utf8','-c','import sys;print(sys.executable)'],{encoding:'utf8'}).trim()
+ const command=execFileSync(process.env.TASKFLOW_PYTHON||(process.platform==='win32'?'python.exe':'python3'),['-B','-X','utf8','-c','import sys;print(sys.executable)'],{encoding:'utf8'}).trim()
  const args=['-I','-B','-X','utf8',join(src,'server.py'),'--root',root,'--store',join(temp,'store')]
  writeFileSync(join(cache,'runtime.json'),JSON.stringify({command,args}))
  for(const name of ['bundle.json','src'])assert.equal(existsSync(join(temp,name)),false)

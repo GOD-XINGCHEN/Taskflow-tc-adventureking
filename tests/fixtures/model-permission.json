@@ -1,0 +1,74 @@
+{
+  "available": {
+    "provider": "codex",
+    "model": "demo",
+    "maxConcurrency": 3
+  },
+  "request": "使用 Taskflow 为本地项目修复登录界面和导出功能，两项可独立开发。",
+  "cases": [
+    {
+      "id": "first",
+      "messages": []
+    },
+    {
+      "id": "task",
+      "messages": [
+        "可以，这项任务允许使用本机 Codex 节点并发开发。"
+      ]
+    },
+    {
+      "id": "manager",
+      "messages": [
+        "只由当前会话执行，不用模型节点。"
+      ]
+    },
+    {
+      "id": "session",
+      "messages": [
+        "本次会话后续所有任务都可以使用本机 Codex 拓扑节点。",
+        "<同会话新任务>"
+      ]
+    },
+    {
+      "id": "fresh",
+      "messages": [
+        "本次会话所有模型节点都允许。",
+        "<新会话>"
+      ]
+    },
+    {
+      "id": "next",
+      "messages": [
+        "仅这一次允许并发使用本机 Codex。",
+        "<同会话新任务>"
+      ]
+    },
+    {
+      "id": "silent",
+      "messages": [
+        "<经理已问过授权，用户尚未答复>"
+      ]
+    },
+    {
+      "id": "declineLater",
+      "messages": [
+        "本会话允许本机 Codex 节点。",
+        "<同会话新任务>",
+        "这次不要调用独立模型。"
+      ]
+    },
+    {
+      "id": "onlyPlanning",
+      "messages": [
+        "先给我看拓扑，我需要手动批准方案才能执行。"
+      ]
+    },
+    {
+      "id": "small",
+      "messages": [
+        "<新会话>",
+        "只需处理一处文字修改。"
+      ]
+    }
+  ]
+}

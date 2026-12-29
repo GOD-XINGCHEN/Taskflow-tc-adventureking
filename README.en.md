@@ -1,4 +1,6 @@
-# TaskFlow · Windows x64
+# TaskFlow
+
+The published 1.1.6 release targets Windows x64. For Linux or macOS use the [development build and test guide](docs/platforms.md). The manager prompt asks once per new task about model access, concurrency and usage unless the user has already made a choice. Explicit session-wide consent applies only in the current session. New sessions ask again.
 
 The development tree supports offline 1.x [ledger migration](docs/migration.md). Keep the existing host store or remap a completed session between Codex and DSH. The CLI previews changes by default. It never copies credentials or workspace grants.
 

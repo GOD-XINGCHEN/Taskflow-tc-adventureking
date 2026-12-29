@@ -1,5 +1,7 @@
 """One ephemeral CLI session per approved lease."""
 import ctypes
+from contextlib import contextmanager
+import deployment
 from ctypes import wintypes as w
 import json
 import os
@@ -58,15 +60,17 @@ def _prepare_codex_home(codex_home):
     # Isolate child Codex CLI from global ~/.codex/config.toml, MCP servers,
     # and plugins so workers cannot escape the attempt sandbox or call TaskFlow
     # recursively. Copy only credential files and write a minimal locked config.
-    codex_home.mkdir(parents=True, exist_ok=True)
-    src = Path(os.environ['CODEX_HOME']) if os.getenv('CODEX_HOME') else (
-        Path(os.environ['USERPROFILE']) / '.codex' if os.getenv('USERPROFILE') else None)
+    deployment.private_directory(codex_home)
+    src = deployment.codex_home()
     if src and src.is_dir() and not any(p.is_symlink() or p.is_junction() for p in (src, *src.parents)):
         for name in ('auth.json', '.credentials.json'):
             item = src / name
             try:
                 if item.is_file() and not item.is_symlink() and not item.is_junction() and item.stat().st_size <= 1_048_576:
-                    (codex_home / name).write_bytes(item.read_bytes())
+                    dst = codex_home / name
+                    dst.write_bytes(item.read_bytes())
+                    if os.name!='nt':
+                        dst.chmod(0o600)
             except OSError:
                 pass
     lines = ['# Isolated TaskFlow worker config: zero MCP servers, zero plugins, zero cloud apps.']
@@ -145,7 +149,8 @@ def _consume_event(ev, state, reported, emit):
     return True
 
 
-def _execute(args, directory, env, inp, err, cancel, timeout, result, initial_meta=None, on_update=None):
+@contextmanager
+def _windows_tree(args, cwd, env, stdin, stdout, stderr):
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.CreateJobObjectW.restype = w.HANDLE
     handle = w.HANDLE(kernel.CreateJobObjectW(None, None))
@@ -153,73 +158,21 @@ def _execute(args, directory, env, inp, err, cancel, timeout, result, initial_me
         raise ctypes.WinError(ctypes.get_last_error())
     proc = None
     assigned = False
-    reader = None
-    state = dict(jsonl=False, turns=0, toolCalls=0, usage={}, raw=[], rawBytes=0, overflow=False, lastMessage='')
-
-    def emit(payload):
-        if on_update:
-            try:
-                on_update(payload)
-            except Exception:
-                pass
-
     try:
         limits = _Limits(flags=0x2000)
         if not kernel.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
             raise ctypes.WinError(ctypes.get_last_error())
-        need(not cancel.is_set(), 'cancelled')
         # CREATE_SUSPENDED closes the spawn-to-assignment escape window.
-        proc = subprocess.Popen(args, cwd=directory, env=env, stdin=inp,
-                                stdout=subprocess.PIPE, stderr=err,
+        proc = subprocess.Popen(args, cwd=cwd, env=env, stdin=stdin,
+                                stdout=stdout, stderr=stderr,
                                 creationflags=subprocess.CREATE_NO_WINDOW | 0x4)
-        result['pid'] = proc.pid
         process = w.HANDLE(int(proc._handle))
         if not kernel.AssignProcessToJobObject(handle, process):
             raise ctypes.WinError(ctypes.get_last_error())
         assigned = True
         if ctypes.WinDLL('ntdll').NtResumeProcess(process) != 0:
             raise OSError('resume')
-        result.pop('notSent')
-        reported = dict(pid=proc.pid, workerBirth=leases.birth(proc.pid))
-        if initial_meta:
-            reported.update({k: v for k, v in initial_meta.items() if v})
-        emit(dict(reported))
-
-        def read_stdout():
-            try:
-                for raw_line in proc.stdout:
-                    text = raw_line.decode('utf8', 'replace').strip()
-                    if not text:
-                        continue
-                    consumed = False
-                    if text.startswith('{'):
-                        try:
-                            ev = json.loads(text)
-                            if isinstance(ev, dict) and isinstance(ev.get('type'), str):
-                                consumed = _consume_event(ev, state, reported, emit)
-                        except ValueError:
-                            consumed = False
-                    if not consumed:
-                        state['rawBytes'] += len(raw_line)
-                        if state['rawBytes'] > 4_000_000:
-                            state['overflow'] = True
-                        else:
-                            state['raw'].append(text)
-            except OSError:
-                pass
-
-        reader = threading.Thread(target=read_stdout, daemon=True)
-        reader.start()
-        deadline = time.monotonic() + timeout
-        while proc.poll() is None:
-            remaining = deadline - time.monotonic()
-            need(remaining > 0, 'timeout')
-            need(not cancel.wait(min(.05, remaining)), 'cancelled')
-        reader.join(2)
-        for k in ('observedModel', 'observedEffort', 'threadId', 'turnId'):
-            if k in reported:
-                result[k] = reported[k]
-        return proc.returncode, state
+        yield proc
     finally:
         try:
             if assigned:
@@ -230,13 +183,74 @@ def _execute(args, directory, env, inp, err, cancel, timeout, result, initial_me
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait()
-                if proc.stdout is not None:
-                    try:
-                        proc.stdout.close()
-                    except OSError:
-                        pass
-            if reader is not None:
-                reader.join(1)
+
+
+def _execute(args, directory, env, inp, err, cancel, timeout, result, initial_meta=None, on_update=None):
+    reader = None
+    state = dict(jsonl=False, turns=0, toolCalls=0, usage={}, raw=[], rawBytes=0, overflow=False, lastMessage='')
+
+    def emit(payload):
+        if on_update:
+            try:
+                on_update(payload)
+            except Exception:
+                pass
+
+    need(not cancel.is_set(), 'cancelled')
+    if os.name == 'nt':
+        process_tree = _windows_tree
+    else:
+        from posix_tree import process_tree
+    proc = None
+    try:
+        with process_tree(args, cwd=directory, env=env, stdin=inp, stdout=subprocess.PIPE, stderr=err) as proc:
+            result['pid'] = proc.pid
+            result.pop('notSent')
+            reported = dict(pid=proc.pid, workerBirth=leases.birth(proc.pid))
+            if initial_meta:
+                reported.update({k: v for k, v in initial_meta.items() if v})
+            emit(dict(reported))
+
+            def read_stdout():
+                try:
+                    for raw_line in proc.stdout:
+                        text = raw_line.decode('utf8', 'replace').strip()
+                        if not text:
+                            continue
+                        consumed = False
+                        if text.startswith('{'):
+                            try:
+                                ev = json.loads(text)
+                                if isinstance(ev, dict) and isinstance(ev.get('type'), str):
+                                    consumed = _consume_event(ev, state, reported, emit)
+                            except ValueError:
+                                consumed = False
+                        if not consumed:
+                            state['rawBytes'] += len(raw_line)
+                            if state['rawBytes'] > 4_000_000:
+                                state['overflow'] = True
+                            else:
+                                state['raw'].append(text)
+                except OSError:
+                    pass
+
+            reader = threading.Thread(target=read_stdout, daemon=True)
+            reader.start()
+            deadline = time.monotonic() + timeout
+            while proc.poll() is None:
+                remaining = deadline - time.monotonic()
+                need(remaining > 0, 'timeout')
+                need(not cancel.wait(min(.05, remaining)), 'cancelled')
+            reader.join(2)
+            for k in ('observedModel', 'observedEffort', 'threadId', 'turnId'):
+                if k in reported:
+                    result[k] = reported[k]
+            return proc.returncode, state
+    finally:
+        if reader is not None:
+            reader.join(1)
+        if proc is not None and proc.stdout is not None:
+            proc.stdout.close()
 
 
 def run_codex_task(root, store, run_id, attempt_id, node, job, upstream_files, cancel_event, on_update=None):
@@ -255,13 +269,15 @@ def run_codex_task(root, store, run_id, attempt_id, node, job, upstream_files, c
                                            declared_files=node.get('files', []),
                                            output_bases=job.get('outputBases'))
         meta['sandboxFiles'] = len(baseline)
-        temp.mkdir()
+        temp.mkdir(mode=0o700)
         _prepare_codex_home(codex_home)
         allowed = ('SYSTEMROOT WINDIR SYSTEMDRIVE COMSPEC PATHEXT PROGRAMFILES PROGRAMFILES(X86) '
                    'PROGRAMDATA USERPROFILE HOMEDRIVE HOMEPATH LOCALAPPDATA APPDATA PATH '
                    'HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY SSL_CERT_FILE')
         env = {k: os.environ[k] for k in allowed.split() if k in os.environ}
         env.update(TEMP=str(temp), TMP=str(temp), CODEX_HOME=str(codex_home))
+        if os.name!='nt':
+            env.update(HOME=str(temp), TMPDIR=str(temp), LC_ALL='C', PYTHONUTF8='1')
         paths = node.get('files', [])
         prompt = ('Work only inside the current working directory. ' +
                   ('Edit only these declared files: ' + dump(paths) if paths else

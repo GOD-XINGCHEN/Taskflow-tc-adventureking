@@ -30,7 +30,7 @@ try{
  const url=b.env.TF_AGENT_ENDPOINT
  assert.equal((await fetch(url,{method:'POST'})).status,403)
  assert.equal((await fetch(url,{method:'POST',headers:{authorization:'Bearer '+b.env.TF_AGENT_API_KEY},body:'{"model":"bad"}'})).status,400)
- await promisify(execFile)('python.exe',['-B','-c',`
+ await promisify(execFile)(process.env.TASKFLOW_PYTHON||(process.platform==='win32'?'python.exe':'python3'),['-B','-c',`
 import sys,threading,tempfile,pathlib
 sys.path.insert(0,'p1/codex/plugins/taskflow/src')
 import agent_worker

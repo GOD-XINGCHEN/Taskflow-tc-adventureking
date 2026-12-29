@@ -1,9 +1,96 @@
 """An invalid result token does not terminate its underlying work."""
-import ctypes,os,time
-from ctypes import wintypes as w
+import ctypes
+import errno
+import os
+import sys
+import time
+from pathlib import Path
+from uuid import UUID
+
+
+def _linux_birth(pid):
+    # Keep boot ID failures separate from the missing-PID case below.
+    boot_path = Path('/proc/sys/kernel/random/boot_id')
+    try:
+        boot = UUID(boot_path.read_text(encoding='ascii').strip()).int
+    except ValueError as exc:
+        raise OSError(errno.EIO, 'Invalid Linux boot ID') from exc
+    if not boot:
+        raise OSError(errno.EIO, 'Invalid Linux boot ID')
+
+    path = Path(f'/proc/{pid:d}/stat')
+    try:
+        stat = path.read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+    # comm may contain parentheses, newlines and arbitrary non-UTF-8 bytes.
+    # After its final ')' the state is field 3 and starttime is field 22.
+    name, _, tail = stat.rpartition(b')')
+    fields = tail.split()
+    if (not name.startswith(f'{pid} ('.encode()) or len(fields) < 20
+            or len(fields[0]) != 1 or not fields[19].isdigit()):
+        raise OSError(errno.EIO, f'Invalid process data in {path}')
+    if fields[0] in (b'Z', b'X', b'x'):
+        return None
+
+    ticks = int(fields[19])
+    if ticks >= 1 << 64:
+        raise OSError(errno.EIO, f'Invalid start time in {path}')
+    # Kernel ticks can start at zero and repeat on the next boot.
+    return (boot << 64) | ticks
+
+
+_PROC_PIDTBSDINFO = 3
+
+
+class _ProcBsdInfo(ctypes.Structure):
+    _fields_ = [
+        ('pbi_flags', ctypes.c_uint32),
+        ('pbi_status', ctypes.c_uint32),
+        ('_xstatus_through_rfu_1', ctypes.c_uint32 * 10),
+        ('pbi_comm', ctypes.c_char * 16),
+        ('pbi_name', ctypes.c_char * 32),
+        ('_nfiles_through_nice', ctypes.c_uint32 * 6),
+        ('pbi_start_tvsec', ctypes.c_uint64),
+        ('pbi_start_tvusec', ctypes.c_uint64),
+    ]
+
+
+def _macos_birth(pid):
+    proc_pidinfo = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True).proc_pidinfo
+    proc_pidinfo.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                             ctypes.c_void_p, ctypes.c_int)
+    proc_pidinfo.restype = ctypes.c_int
+    info = _ProcBsdInfo()
+    size = ctypes.sizeof(info)
+    ctypes.set_errno(0)
+    count = proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(info), size)
+    if count <= 0:
+        error = ctypes.get_errno() or errno.EIO
+        if error == errno.ESRCH:
+            return None
+        raise OSError(error, f'proc_pidinfo({pid}) failed ({os.strerror(error)})')
+    if count != size:
+        raise OSError(errno.EIO, f'Incomplete proc_pidinfo result for PID {pid}')
+    if info.pbi_status == 5:  # SZOMB
+        return None
+    start = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+    if not start or info.pbi_start_tvusec >= 1_000_000:
+        raise OSError(errno.EIO, f'Invalid start time for PID {pid}')
+    return start
+
 
 def birth(pid):
     # Process identity across MCP restarts. Unknown access fails closed.
+    if sys.platform.startswith('linux'):
+        return _linux_birth(pid)
+    if sys.platform == 'darwin':
+        return _macos_birth(pid)
+    if sys.platform != 'win32':
+        raise NotImplementedError(f'Process identity unavailable on {sys.platform}')
+
+    from ctypes import wintypes as w
     dll=ctypes.WinDLL('kernel32',use_last_error=True)
     dll.OpenProcess.restype=w.HANDLE
     h=dll.OpenProcess(0x101000,False,pid)
@@ -31,7 +118,6 @@ def revoke(s,nodes,reason):
         else:row.update(end=time.time())
 
 def cleanup_attempt_dirs(store,run_id,ticket):
-    from pathlib import Path
     import attempt_sandbox as sandbox
     base=Path(store)/run_id/ticket
     for name in ('codex-home','sandbox','tmp'):
@@ -40,7 +126,6 @@ def cleanup_attempt_dirs(store,run_id,ticket):
 
 def sweep_orphans(store,db):
     # Remove leftover attempt credential/sandbox dirs from hard-crashed runs.
-    from pathlib import Path
     root=Path(store)
     live=set()
     for run_id,body in db.execute('select id,body from runs'):

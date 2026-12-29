@@ -138,6 +138,7 @@ class Recovery(unittest.TestCase):
             self.assertEqual(z['phase'],'delivered')
             self.assertEqual(self.files['out.txt'],'7')
 
+    @unittest.skipUnless(os.name=='nt','Win32 OpenProcess error codes')
     def test_unreadable_process_identity(self):
         # Access to the System process depends on the runner's privileges.
         for error in (5,87):

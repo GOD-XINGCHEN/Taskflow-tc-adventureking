@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from functools import lru_cache
 from pathlib import Path
+from deployment import codex_home
 
 
 def _candidates():
@@ -17,11 +18,11 @@ def _candidates():
     if os.name == 'nt' and os.getenv('SYSTEMROOT'):
         yield from (('windowsapps', p) for p in sorted(Path(r'C:\Program Files\WindowsApps').glob(
             'OpenAI.Codex_*/app/resources/codex.exe'), reverse=True))
-    if os.getenv('USERPROFILE'):
+    if os.name == 'nt' and os.getenv('USERPROFILE'):
         extensions = Path(os.environ['USERPROFILE']) / '.vscode/extensions'
         yield from (('vscode', p) for p in sorted(extensions.glob(
             'openai.chatgpt-*/bin/windows-x86_64/codex.exe'), reverse=True))
-    for name in ('codex.exe', 'codex'):
+    for name in (('codex.exe', 'codex') if os.name == 'nt' else ('codex',)):
         found = shutil.which(name)
         if found:
             yield 'path', Path(found)
@@ -40,8 +41,7 @@ def _version(exe, mtime, flag):
 
 
 def _codex_defaults():
-    base = Path(os.environ['CODEX_HOME']) if os.getenv('CODEX_HOME') else (
-        Path(os.environ['USERPROFILE']) / '.codex' if os.getenv('USERPROFILE') else None)
+    base = codex_home()
     if not base:
         return None, None
     cfg = base / 'config.toml'
@@ -69,7 +69,8 @@ def _discover():
         info['source'] = source
         reason = 'invalid_binary'
         try:
-            if (not exe.is_absolute() or '..' in exe.parts or exe.name.lower() != 'codex.exe'
+            if (not exe.is_absolute() or '..' in exe.parts
+                    or (exe.name.lower() != 'codex.exe' if os.name=='nt' else exe.name != 'codex' or not os.access(exe,os.X_OK))
                     or any(p.is_symlink() or p.is_junction() for p in (exe, *exe.parents))
                     or not exe.is_file()):
                 continue

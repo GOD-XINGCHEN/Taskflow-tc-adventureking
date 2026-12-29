@@ -2,7 +2,11 @@ import argparse,sys,json,os,threading
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from core import Engine,HOME,dump,need,Refusal
+from deployment import data_root,private_directory
 VERSION='1.1.6'
+MODEL_PROMPT=('每个新任务开始时，先查 taskflow_pm_context，在首次定案前主动询问一次模型授权。'
+              '说清可用模型、建议并发数和可能消耗额度，询问“本次允许使用这些模型节点并发开发吗？”'
+              '本任务已明确授权或拒绝时不重复问。用户明确授权整个当前会话时，在该范围内直接执行，单次授权只限本任务。新会话重新询问，未获明确同意不得启用模型节点。')
 ops='open panel context propose start approve status history delivery revise merge reject retry recover rollback pause resume commit send usage concern resolve hold release stop'.split()
 URI='ui://taskflow-rewrite/graph.html'
 RESOURCE=dict(uri=URI,name='任务拓扑',mimeType='text/html;profile=mcp-app')
@@ -15,6 +19,7 @@ def tool(k):
     desc={'recover':'失败时先看 decisionRequest，用 context 传 id、v 重比。upgrade 传 node、ticket、reason、model 和可选 effort、credits、fallbacks、routing，重新批准。恢复中断任务。手动票据过期时从 status.refresh 取 action=refresh、node、ticket，传 id、v 定向重新领取。','open':'在当前会话打开任务拓扑。不启动外部浏览器。','context':'空参取部署声明 resources 、同会话 history 和 experience，按授权与任务自由拆分和指派，无默认图。传 id、v 重比剩余工作，也可加 plan 试算 routes 与 outlook，用 managerReason 留下决策依据。模型节点 who=worker、provider=chat、model、task，可选 effort、credits、fallbacks（各自 model、effort、credits）和 routing（primary、reliability、cost、speed），必须先获用户授权，按宿主策略审批。inspect 返回授权文件依赖提示，read 选择全文，excerpts 单独按 path、start、count 取行。比较 plan。nodes 每项 id, seconds, needs, files, action 或 who=manager 等待提交。','propose':'提交拓扑，已授权模型计划默认自动审查。手动确认传 confirm=true。','start':'自主执行 plan。用户要求确认时必须 confirm=true。','merge':'经理验收后提供 id、v、revision 交付到绑定根目录。','commit':'提交经理承担的节点，提供 id、v、node、attempt 和 edits 或 value。','usage':'按唯一 key 上报当轮用量增量。'}
     fields={'id':'string','v':'integer','revision':'string','plan':'object','op':'string','row':'object','node':'string','attempt':'string','edits':'object','editsJSON':'string','text':'string','to':'string','replyTo':'integer','reason':'string','preview':'boolean','rebase':'boolean','compact':'boolean','execution':'string','nodes':'array','confirm':'boolean','seconds':'integer','park':'boolean','survey':'object','inspect':'array','excerpts':'array','read':'array','sequence':'integer','position':'object','action':'string','ticket':'string','model':'string','effort':'string','credits':'number','routing':'string','fallbacks':'array','token':'string','before':'string','after':'string','button':'string'}
     if k in ('propose','start','revise','context'):
+        if k!='revise':desc[k]=MODEL_PROMPT+'\n'+desc[k]
         desc[k]=desc.get(k,'修订计划，传 id、v、plan。')+' 最终审核自动连接所有终点。以 output.md 为交付报告，可明确声明该文件，否则自动汇总。交付必须有计划级 required 与 tests。用 read 读取每个 file:相对路径及无文件终点节点 ID 断言预期值，或用受信套件。未覆盖请 revise。'
     schema=dict(type='object',properties={f:dict(type=t) for f,t in fields.items()},additionalProperties=True)
     for key in ('inspect','read'):schema['properties'][key]['items']={'type':'string'}
@@ -29,7 +34,8 @@ def tool(k):
         props=schema['properties']
         props['nodes']['items']['properties']=dict(provider=dict(type='string',enum=['chat','codex','agent']),
             model=dict(type='string'),effort=dict(type='string'),task=dict(type='string'),timeoutSeconds=timeout,maxTurns=turns)
-        props['plan']['properties']=dict(nodes=props['nodes'],authorizeModels=dict(type='boolean'))
+        props['plan']['properties']=dict(nodes=props['nodes'],authorizeModels=dict(type='boolean',
+            description='仅在用户明确授权本任务的模型节点后设为 true。计划审批与模型授权分别处理。'))
         if k=='recover':props.update(timeoutSeconds=timeout,maxTurns=turns)
     schema['properties']['excerpts']['items']=dict(type='object',properties=dict(path=dict(type='string'),start=dict(type='integer',minimum=1),count=dict(type='integer',minimum=1)),required=['path','start','count'],additionalProperties=False)
     result=dict(name=name(k),description=desc.get(k,'任务拓扑 '+k+'，写操作须传 id、v。'),inputSchema=schema)
@@ -67,7 +73,7 @@ def handle(e,method,p):
     if method=='tools/call':
         try:
             if e is None and p['name']=='taskflow_pm_context' and not p.get('arguments'):
-                return dict(content=[dict(type='text',text=dump(dict(root=None,needsBinding=True,tool='taskflow_bind_workspace')))])
+                return dict(content=[dict(type='text',text=dump(dict(root=None,needsBinding=True,tool='taskflow_bind_workspace',modelPrompt=MODEL_PROMPT)))])
             if e is None and (p['name']=='taskflow_open' or
                               (p['name']=='taskflow_panel' and p.get('arguments',{}).get('op')=='history')):
                 if p['name']=='taskflow_open':
@@ -81,6 +87,7 @@ def handle(e,method,p):
                 op=arg.get('op','history') if op=='panel' else 'history'
                 need(op in ('history','status','propose','revise','approve','pause','resume','merge','reject','rollback','send','retry','recover','prepare_view','observe_view','view_load','view_save','hold','release','stop'),'panel')
             value=e.call(op,arg)
+            if op=='context' and not arg:value=dict(value,modelPrompt=MODEL_PROMPT)
             if op=='history' and p['name']=='taskflow_panel' and arg.get('includeWorkspace'):
                 value=dict(entries=value,root=str(e.root))
             if getattr(e,'host',None)=='codex':value=codex_review(e,op,arg,value)
@@ -96,7 +103,7 @@ class Workspaces:
         self.opts=opts
         self.engines={}
         self.store=Path(opts.store).resolve()
-        self.store.mkdir(parents=True,exist_ok=True)
+        private_directory(self.store)
         self.lock=threading.Lock()
         self.db=sqlite3.connect(self.store/'ledger.db',timeout=30,check_same_thread=False)
         with self.db:
@@ -175,13 +182,13 @@ if __name__=='__main__':
             a.error('ambiguous workspace binding')
         override=os.getenv('TASKFLOW_CODEX_STORE' if opts.codex else 'TASKFLOW_DSH_STORE')
         if opts.codex and not opts.legacy_root:opts.legacy_root=os.getenv('TASKFLOW_LEGACY_ROOT')
-        data=os.getenv('LOCALAPPDATA')
+        data=data_root()
         if override is not None:
             if not Path(override).is_absolute() or not (Path(override)/'ledger.db').is_file():
                 a.error('expected absolute path to an existing TaskFlow store')
             opts.store=Path(override)
-        elif data and Path(data).is_absolute():
-            opts.store=Path(data)/'TaskFlow'/'v1'/('codex' if opts.codex else 'dsh')
+        elif data:
+            opts.store=data/('codex' if opts.codex else 'dsh')
     elif (not opts.codex and not opts.root) or not opts.store:
         a.error('specify --root and --store')
     if opts.codex and not opts.root:opts.root=os.getenv('TASKFLOW_WORKSPACE')
