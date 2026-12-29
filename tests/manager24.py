@@ -45,6 +45,7 @@ class Test(unittest.TestCase):
         class Peer:
             def __init__(peer,host,port,timeout):
                 me.assertEqual((host,port),('127.0.0.1',3210))
+            def connect(peer):pass
             def request(peer,method,path,body,headers):
                 me.assertEqual((method,path),('POST','/v1/chat/completions'))
                 me.calls.append(json.loads(body))

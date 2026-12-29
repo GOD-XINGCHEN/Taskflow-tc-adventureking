@@ -1,4 +1,5 @@
 """Shared plugin deployment, process ownership and prompt contract."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT/'p1/codex/plugins/taskflow'
@@ -16,6 +17,7 @@ sys.path.insert(0, str(SRC))
 import core
 import deployment
 import leases
+import posix_tree
 import server
 import worker_discovery
 
@@ -78,6 +80,39 @@ class Platform(unittest.TestCase):
         self.assertIn('明确授权整个当前会话',server.MODEL_PROMPT)
         self.assertIn('新会话重新询问',server.MODEL_PROMPT)
         self.assertNotIn('authorizeModels',server.handle(None,'tools/call',dict(name='taskflow_pm_context'))['content'][0]['text'])
+
+    def test_darwin_group_cleanup_requires_confirmed_exit(self):
+        denied = PermissionError(errno.EPERM, 'operation not permitted')
+        worker = Mock(pid=1234)
+        with (patch.object(posix_tree, 'sys', platform='darwin') as platform,
+              patch.object(posix_tree, 'signal', SIGKILL=9),
+              patch.object(posix_tree, 'os') as system):
+            for code in (0, 17):
+                worker.poll.return_value = code
+                system.killpg.reset_mock()
+                system.killpg.side_effect = [denied, ProcessLookupError()]
+                posix_tree._kill_group(worker)
+                self.assertEqual(system.killpg.call_args_list, [call(worker.pid, 9), call(worker.pid, 0)])
+            for host, code, probe in [('darwin', None, None), ('linux', 0, None),
+                                      ('darwin', 0, None), ('darwin', 0, denied)]:
+                with self.subTest(host=host, code=code, probe=probe):
+                    platform.platform = host
+                    worker.poll.return_value = code
+                    system.killpg.reset_mock()
+                    system.killpg.side_effect = [denied, probe]
+                    with self.assertRaises(PermissionError):
+                        posix_tree._kill_group(worker)
+                    expected = [call(worker.pid, 9)]
+                    if host == 'darwin' and code is not None:
+                        expected.append(call(worker.pid, 0))
+                    self.assertEqual(system.killpg.call_args_list, expected)
+
+    @unittest.skipUnless(os.name=='posix','POSIX child status')
+    def test_worker_exit_status(self):
+        for code in (0, 17):
+            with self.subTest(code=code), posix_tree.process_tree(
+                    [sys.executable, '-I', '-B', '-c', f'raise SystemExit({code})']) as proc:
+                self.assertEqual(proc.wait(timeout=8), code)
 
     @unittest.skipUnless(os.name=='posix','POSIX CLI, modes and process groups')
     def test_native_worker(self):

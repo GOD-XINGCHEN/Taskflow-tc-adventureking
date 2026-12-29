@@ -152,6 +152,21 @@ class BatchOne(unittest.TestCase):
         self.assertEqual(self.e.call('history', {}), [])
         self.propose(**lab.check('x', 1))
 
+    def test_transport_accounting_by_send_phase(self):
+        os.environ.update(TF_ENABLE_MODEL='1', TF_CHAT_PORT='3210', TF_CHAT_MODEL='jade')
+        for error in (ConnectionRefusedError, TimeoutError, ConnectionResetError):
+            with self.subTest(error=error), patch.object(provider.http.client, 'HTTPConnection') as http:
+                conn = http.return_value
+                conn.connect.side_effect = error
+                self.assertEqual(provider.request({}, lab.worker()), dict(error='model_transport', notSent=True))
+                conn.request.assert_not_called()
+                conn.close.assert_called_once()
+                conn.connect.side_effect = None
+                conn.request.side_effect = error
+                self.assertEqual(provider.request({}, lab.worker()), dict(error='model_transport', usage=dict(requests=1)))
+                conn.request.assert_called_once()
+                self.assertEqual(conn.close.call_count, 2)
+
     def test_budget_recovery(self):
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
@@ -164,9 +179,6 @@ class BatchOne(unittest.TestCase):
         server.server_bind()  # Reserve the port without listening.
         os.environ.update(TF_ENABLE_MODEL='1', TF_CHAT_PORT=str(server.server_port), TF_CHAT_MODEL='jade')
         node = lab.worker()
-        self.assertEqual(provider.request({}, node), dict(error='model_transport', notSent=True))
-        with patch.object(provider.http.client.HTTPConnection, 'request', side_effect=ConnectionResetError):
-            self.assertEqual(provider.request({}, node), dict(error='model_transport', usage=dict(requests=1)))
         ref = self.propose(node, authorizeModels=True, budget=1)
         queue = []
 
@@ -180,7 +192,10 @@ class BatchOne(unittest.TestCase):
                 target(*args)
             return self.e.call('status', ref)
 
-        failed = dispatch('approve')
+        # A bound, non-listening socket can stall instead of refusing on macOS.
+        # Inject the failed connection only. The retry uses the real server.
+        with patch.object(provider.http.client.HTTPConnection, 'connect', side_effect=TimeoutError):
+            failed = dispatch('approve')
         self.assertEqual(failed['phase'], 'repair')
         self.assertTrue(failed['attempts'][0]['notSent'])
         self.assertEqual(failed['usage'], [])

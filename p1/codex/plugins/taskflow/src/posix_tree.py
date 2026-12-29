@@ -4,6 +4,7 @@ The private pipe is held only by the MCP host. Cancellation and an abrupt host
 exit both close it. The supervisor lives outside the worker's process group.
 """
 from contextlib import contextmanager
+import errno
 import os
 from pathlib import Path
 import select
@@ -31,6 +32,24 @@ def process_tree(args, **kwargs):
             proc.wait(timeout=6)
 
 
+def _kill_group(worker):
+    try:
+        os.killpg(worker.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except PermissionError as exc:
+        # Darwin can return EPERM for a group containing only the unreaped
+        # leader. Reap an exited leader and verify that the group vanished.
+        # Never send another terminating signal after releasing its PID.
+        if sys.platform != 'darwin' or exc.errno != errno.EPERM or worker.poll() is None:
+            raise
+        try:
+            os.killpg(worker.pid, 0)
+        except ProcessLookupError:
+            return
+        raise
+
+
 def supervise(fd, args):
     os.set_inheritable(fd, False)
     # The child gets a new process group in this private session. Keep the
@@ -47,11 +66,10 @@ def supervise(fd, args):
                 break
     finally:
         try:
-            os.killpg(worker.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        worker.wait()
-        os.close(fd)
+            _kill_group(worker)
+            worker.wait()
+        finally:
+            os.close(fd)
     code = worker.returncode
     return code if code >= 0 else 128-code
 
