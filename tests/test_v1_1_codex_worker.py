@@ -54,8 +54,13 @@ elif task=='stderr_stream':
     print('tokens used\\n4,321', file=sys.stderr, flush=True)
     Path(sys.argv[3]).write_text('S')
     print('streamed')
+elif task=='delay':
+    started=time.monotonic_ns()
+    time.sleep(1)
+    ended=time.monotonic_ns()
+    Path(sys.argv[3]).write_text(f'{os.getpid()} {started} {ended}')
+    print('done')
 else:
-    if task=='delay':time.sleep(1)
     print('model: gpt-6.3-astra\\nreasoning effort: low', file=sys.stderr, flush=True)
     Path(sys.argv[3]).write_text('A')
     Path('extra').write_text('ignored')
@@ -306,8 +311,16 @@ class Test(unittest.TestCase):
         self.start(node('a','delay'),node('b','delay'),explicit='multi')
         s=self.wait()
         elapsed=time.monotonic()-start
-        print('parallel seconds',round(elapsed,3))
-        self.assertLess(elapsed,1.8)
+        # Compare the actual work intervals on the shared monotonic clock.
+        # Sandbox preparation and cleanup are not part of either one-second job.
+        rows = [tuple(map(int, s['done'][k]['files'][k].split())) for k in ('a','b')]
+        pids, starts, ends = zip(*rows)
+        overlap = (min(ends) - max(starts)) / 1e9
+        span = (max(ends) - min(starts)) / 1e9
+        print(f'parallel seconds {elapsed:.3f}, work {span:.3f}, overlap {overlap:.3f}')
+        self.assertEqual(len(set(pids)), 2)
+        self.assertGreater(overlap, 0)
+        self.assertLess(span, 1.8)
         self.assertEqual(len({a['pid'] for a in s['attempts']}),2)
 
     def test_merge(self):
