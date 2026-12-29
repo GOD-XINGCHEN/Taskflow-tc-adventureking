@@ -6,7 +6,7 @@
 
 ## 用一个已有项目开始
 
-先从仓库根目录运行 `python -I -B tools/build_harness.py --list`。第一列参数是生成器的宿主 ID。以下命令相互独立，选所需的一条。把示例路径换成实际绝对路径，项目须已存在，输出位置、项目和 TaskFlow 账本须分开。
+解压 [TaskFlow 1.2.0 Harness Kit](https://github.com/tc-adventureking/Taskflow/releases/download/v1.2.0/Taskflow-v1.2.0-Harness-Kit.zip) 或打开对应的源码根目录，运行 `python -I -B tools/build_harness.py --list`。每项的 `id` 字段是宿主 ID，`entry` 是输出目录中的入口路径。以下命令相互独立，选所需的一条。把示例路径换成实际绝对路径，项目须已存在，输出位置、项目和 TaskFlow 账本须分开。
 
 ~~~powershell
 python -I -B tools/build_harness.py qcoder D:\Plugins\TaskFlow-QCoder --workspace 'D:\Projects\Demo'

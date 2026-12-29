@@ -3,7 +3,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from core import Engine,HOME,dump,need,Refusal
 from deployment import data_root,private_directory,HARNESSES,fixed_session
-VERSION='1.1.6'
+VERSION='1.2.0'
 MODEL_PROMPT=('每个新任务开始时，先查 taskflow_pm_context，在首次定案前主动询问一次模型授权。'
               '说清可用模型、建议并发数和可能消耗额度，询问“本次允许使用这些模型节点并发开发吗？”'
               '本任务已明确授权或拒绝时不重复问。用户明确授权整个当前会话时，在该范围内直接执行，单次授权只限本任务。新会话重新询问，未获明确同意不得启用模型节点。')

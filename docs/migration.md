@@ -12,7 +12,7 @@
 | TASKFLOW_DSH_STORE | DSH 1.x 数据目录 |
 | TASKFLOW_LEGACY_ROOT | 旧 Codex 没有 thread_roots 表时，原来固定的项目绝对路径 |
 
-离线安装仍使用安装时的 --store。设置变量后重启相应插件进程。用 taskflow_pm_context 核实项目位置，再用 taskflow_history 核对会话任务。DSH 项目目录由主会话提供。
+Windows 离线安装使用 `setup.cmd install` 的 `--data` 目录，启动时由安装器生成的配置作为 `--store` 传给引擎。设置变量后重启相应插件进程。用 taskflow_pm_context 核实项目位置，再用 taskflow_history 核对会话任务。DSH 项目目录由主会话提供。
 
 ## 迁移数据目录
 
