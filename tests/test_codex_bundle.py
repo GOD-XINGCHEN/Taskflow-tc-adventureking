@@ -114,6 +114,40 @@ class BundleTests(unittest.TestCase):
         self.assert_rejected(self.output, self.temp / "other")
         self.assertFalse(self.output.exists())
 
+    def test_interrupted_staging_never_publishes_an_empty_output(self):
+        stage = runpy.run_path(str(self.repo / SCRIPT))["staged_output"]
+        for archive in (False, True):
+            target = self.temp / ("test.zip" if archive else "folder")
+            with self.subTest(archive=archive):
+                before = set(self.temp.iterdir())
+                with self.assertRaises(KeyboardInterrupt):
+                    with stage(target, archive=archive) as path:
+                        if archive:
+                            with path.open("xb"):
+                                raise KeyboardInterrupt
+                        raise KeyboardInterrupt
+                self.assertEqual(set(self.temp.iterdir()), before)
+                with stage(target, archive=archive) as path:
+                    (path if archive else path / "entry").write_bytes(b"complete")
+                    self.assertFalse(target.exists())
+                self.assertEqual((target if archive else target / "entry").read_bytes(), b"complete")
+
+    def test_staging_does_not_replace_concurrent_outputs(self):
+        stage = runpy.run_path(str(self.repo / SCRIPT))["staged_output"]
+        for archive in (False, True):
+            target = self.temp / ("other.zip" if archive else "other")
+            with self.assertRaises(FileExistsError):
+                with stage(target, archive=archive) as path:
+                    (path if archive else path / "entry").write_bytes(b"candidate")
+                    if archive:
+                        target.write_bytes(b"busy")
+                    else:
+                        target.mkdir()
+            if archive:
+                self.assertEqual(target.read_bytes(), b"busy")
+            else:
+                self.assertEqual(list(target.iterdir()), [])
+
     def test_no_overwrite(self):
         self.output.mkdir()
         self.assert_rejected(self.output)
@@ -147,9 +181,11 @@ class BundleTests(unittest.TestCase):
     def test_write_failure_removes_partial_output(self):
         build = runpy.run_path(str(self.repo / SCRIPT))["build"]
         original_open = Path.open
+        before = set(self.temp.iterdir())
 
         def fail_mcp(path, *args, **kwargs):
-            if path == self.output / PLUGIN / ".mcp.json":
+            if path.match(PLUGIN / ".mcp.json") and args[:1] == ("xb",):
+                self.assertFalse(self.output.exists())
                 raise OSError("simulated write failure")
             return original_open(path, *args, **kwargs)
 
@@ -157,6 +193,7 @@ class BundleTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "simulated write failure"):
                 build(self.output)
         self.assertFalse(self.output.exists())
+        self.assertEqual(set(self.temp.iterdir()), before)
         self.assertTrue(self.mcp.is_file())
 
     def test_hard_link(self):

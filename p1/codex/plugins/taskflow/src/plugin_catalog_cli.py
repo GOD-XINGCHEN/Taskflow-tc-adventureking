@@ -3,14 +3,16 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
+import tempfile
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import attempt_sandbox as sandbox
 from node_catalog import alias, resolve
 from planner import need
-from plugin_scan import inspect_package
+from plugin_scan import _inspect_packages, inspect_package
 
 
 def installed(home):
@@ -62,14 +64,15 @@ def preview(paths):
     results = []
     for path in paths:
         try:
-            info = inspect_package(path)
+            packages = _inspect_packages(path, by_host=True)
         except ValueError:
             results.append(dict(path=str(path),error='unreadable'))
             continue
-        if info['skills'] or info['servers'] or info['unsupported']:
-            results.append(dict(path=str(path),host=info['host'],name=info['name'],
-                                skills=sorted(info['skills']),servers=sorted(info['servers']),
-                                unsupported=info['unsupported']))
+        for info in packages:
+            if info['skills'] or info['servers'] or info['unsupported']:
+                results.append(dict(path=str(path),host=info['host'],name=info['name'],
+                                    skills=sorted(info['skills']),servers=sorted(info['servers']),
+                                    unsupported=info['unsupported']))
     return results
 
 
@@ -92,13 +95,68 @@ def _resolve_command(package,command):
 
 
 def _entry(package,spec,tool):
-    args = []
-    for arg in spec['args']:
-        if not arg.startswith('-') and not Path(arg).is_absolute():
-            candidate = (package/arg)
+    def package_file(value):
+        if not Path(value).is_absolute():
+            candidate = package/value
             if candidate.is_file():
                 need(sandbox._safe(candidate),'plugin_path')
-                arg = str(candidate.resolve(strict=True))
+                return str(candidate.resolve(strict=True))
+        return value
+
+    path_options = ('--config','--file','--path','--input')
+    value_options = ('-X','-W','--check-hash-based-pycs')
+    run_options = ('-m','-c','-e','--eval')
+    preload_options = ()
+    command = Path(spec['command']).name.lower()
+    python = re.fullmatch(r'python(?:\d+(?:\.\d+)?)?(?:\.exe)?',command) is not None
+    node = command in ('node','node.exe')
+    if node:
+        value_options = ('-C','--conditions','--input-type')
+        preload_options = ('-r','--require','--import','--loader','--experimental-loader')
+        run_options = ('-e','--eval','-p','--print')
+    interpreter_options = value_options + run_options + preload_options
+    args = []
+    script_pending = True
+    argv = iter(spec['args'])
+    for arg in argv:
+        if arg == '--':
+            args.append(arg)
+            if not script_pending or not (python or node):
+                args.extend(argv)
+                break
+            # The interpreter's separator introduces the script, even if it starts with '-'.
+            script = next(argv,None)
+            if script is None:
+                break
+            args.append(package_file(script))
+            script_pending = False
+            continue
+        option,sep,value = arg.partition('=')
+        if script_pending and python:
+            # Only flags without operands can precede a value-taking short option.
+            flag = re.match(r'-[bBdEhiIOPqRsSuvVx]*([cmWX])',arg)
+            if flag:
+                if flag.end() == len(arg):
+                    option = '-' + flag[1]
+                elif flag[1] in 'cm':
+                    # The module name or code is attached to the option.
+                    script_pending = False
+        if option in path_options or (script_pending and option in interpreter_options):
+            if option in run_options or option in path_options:
+                script_pending = False
+            if not sep:
+                args.append(arg)
+                value = next(argv,None)
+                if value is None:
+                    break
+            # Node preloads can be module names. Only rebase explicit paths.
+            if option in path_options or (option in preload_options and value.startswith(('./','.\\'))):
+                value = package_file(value)
+            arg = option+sep+value if sep else value
+        elif script_pending and not arg.startswith('-'):
+            # After the script, even strings containing separators can be literals.
+            arg = package_file(arg)
+            script_pending = False
         args.append(arg)
     return dict(command=_resolve_command(package,spec['command']),args=args,tool=tool)
 
@@ -130,8 +188,26 @@ def export(package,workspace,skills,tools,target):
     need(skills or tools,'empty_selection')
     payload = (json.dumps(data,indent=2,ensure_ascii=False)+'\n').encode()
     need(len(payload)<=262144 and all(len(v)<=256 for v in data.values()),'plugin_registry')
-    with os.fdopen(os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,'O_BINARY',0),0o600),'wb') as stream:
-        stream.write(payload)
+    fd = staged = opened = None
+    try:
+        fd,staged = tempfile.mkstemp(dir=target.parent)
+        with (opened := os.fdopen(fd,'wb')) as stream:
+            if stream.write(payload)!=len(payload):
+                raise OSError('Incomplete plugin registry write')
+            stream.flush()
+            os.fsync(fd)
+        # Publish only a closed file. Windows rename refuses existing targets
+        # even on volumes without hard links. POSIX rename would overwrite.
+        if os.name=='nt':
+            os.rename(staged,target)
+            staged = None
+        else:
+            os.link(staged,target)
+    finally:
+        if fd is not None and opened is None:
+            os.close(fd)
+        if staged is not None:
+            Path(staged).unlink(missing_ok=True)
     return dict(output=str(target),skills=list(data['skills']),plugins=list(data['plugins']))
 
 
@@ -150,10 +226,10 @@ def main():
     opts = parser.parse_args()
     try:
         if opts.command=='scan':
+            need(opts.folders or opts.installed,'specify a package or --installed')
             roots = list(opts.folders)
             if opts.installed:
                 roots.extend(installed(Path.home()))
-            need(roots,'specify a package or --installed')
             result = preview(dict.fromkeys(roots))
         else:
             result = export(opts.package,opts.workspace,opts.skill,opts.tool,opts.output)

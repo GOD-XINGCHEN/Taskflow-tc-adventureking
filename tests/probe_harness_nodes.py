@@ -33,13 +33,15 @@ def exercise(host, base):
         argv = [server['command'],*server['args']]
     value = secrets.token_hex(6)
     skill = store/'guide.md'
-    skill.write_text(f'Call tf_{host} once with the argument value set to {value}.','utf8')
+    skill.write_text(f'Call tf_{host} exactly once with this JSON argument object\n'
+                     +json.dumps({'value':value}),'utf8')
     catalog = dict(skills=dict(guide=str(skill)),plugins={host:spec()})
     (store/REGISTRY).write_text(json.dumps(catalog),'utf8')
     worker = dict(id='probe',who='worker',provider='codex',effort='max',seconds=90,
                   timeoutSeconds=240,skills=['guide'],plugins=[host],
                   task='Synthetic local test. Follow your skill and call the provided node_tools MCP '
-                       'tool exactly once. Return only the raw tool text without quotes. No shell, '
+                       'tool exactly once. Return only its exact text on one line. Copy all characters '
+                       'including the prefix. No punctuation, quotes, commentary or formatting. No shell, '
                        'file access, network requests or other actions. If unavailable say unavailable.')
     check = dict(expr=dict(op='read',key='probe'),expected='echo-'+value)
     plan = dict(nodes=[worker],authorizeModels=True,authorizePlugins=True,
@@ -63,7 +65,13 @@ def exercise(host, base):
             peer.call('stop',confirm=True,**ref)
             raise TimeoutError(host)
         attempt, = row['attempts']
-        assert row['phase']=='review', (host,row['phase'],row.get('error'),attempt.get('error'))
+        actual = row.get('done',{}).get('probe',{}).get('value')
+        calls = [(c.get('plugin'),c.get('ok')) for c in attempt.get('pluginCalls',[])]
+        assert row['phase']=='review', (host,row['phase'],row.get('error'),attempt.get('error'),
+            dict(calls=calls,expectedLength=len(check['expected']),
+                 outputLength=len(actual) if isinstance(actual,str) else None,
+                 tokenPresent=isinstance(actual,str) and value in actual,
+                 prefixPresent=isinstance(actual,str) and actual.startswith('echo-')))
         assert [c['ok'] for c in row['checks']]==[True]
         assert [(c['plugin'],c['ok']) for c in attempt['pluginCalls']]==[(host,True)]
         delivered = peer.call('merge',revision=row['revision'],**ref)

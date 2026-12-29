@@ -1,8 +1,9 @@
 """Offline TaskFlow 1.x ledger migration. Never invoked through MCP or a plan."""
 import argparse
-from contextlib import closing, nullcontext
+from contextlib import closing, nullcontext, ExitStack
 import json
 from pathlib import Path, PureWindowsPath
+import re
 import sqlite3
 import sys
 
@@ -49,7 +50,8 @@ def connect(directory, write=False):
 
 def tables(db):
     try:
-        return {name for name, in db.execute("select name from sqlite_master where type='table'")}
+        # SQLite resolves identifiers without regard to ASCII case.
+        return {name.lower() for name, in db.execute("select name from sqlite_master where type='table'")}
     except sqlite3.OperationalError as exc:
         if getattr(exc, 'sqlite_errorname', '') == 'SQLITE_READONLY_ROLLBACK':
             raise ValueError('ledger_needs_recovery: reopen this ledger in its original host, '
@@ -72,6 +74,53 @@ def idle_run(key, body):
     return run
 
 
+def compatible_table(db, table, expected):
+    # The key column can compare differently from its PK index. Only the
+    # engine's default collation and rowid tables support all reads and joins.
+    sql, = db.execute("select sql from sqlite_master where type='table' and name=? collate nocase",
+                      (table,)).fetchone()
+    if re.search(r'\b(?:collate|without)\b', sql, re.I):
+        return False
+    columns = [(r[1].lower(),r[2],r[5],r[6])
+               for r in db.execute('pragma table_xinfo('+table+')')]
+    if columns != [(name,kind,pk,0) for name,kind,pk in expected]:
+        return False
+    # A secondary UNIQUE ON CONFLICT REPLACE can silently delete an unrelated
+    # run. Check both preview and apply before trusting the target's keys.
+    for _, index, unique, origin, _ in db.execute('pragma index_list('+table+')'):
+        if unique:
+            if origin != 'pk':
+                return False
+            if any(coll != 'BINARY' or descending for coll, descending in db.execute(
+                    'select coll,"desc" from pragma_index_xinfo(?) where key=1', (index,))):
+                return False
+    return not db.execute("select 1 from sqlite_master where type='trigger' and tbl_name=? collate nocase",
+                          (table,)).fetchone()
+
+
+def unbound_codex(db, schema):
+    # Before the first workspace is bound, Workspaces has only created
+    # thread_roots. Accept the exact empty bootstrap schema, not arbitrary DBs.
+    return (schema == {'thread_roots'} and
+            compatible_table(db, 'thread_roots', [('thread','TEXT',1), ('root','TEXT',0)]) and
+            [r[1:] for r in db.execute('pragma table_info(thread_roots)')] ==
+            [('thread','TEXT',0,None,1), ('root','TEXT',1,None,0)] and
+            db.execute('select 1 from thread_roots limit 1').fetchone() is None)
+
+
+def taskflow_runs(db, schema):
+    # Older ledgers may have only runs. Every existing table used below
+    # must agree with the engine's key and positional column order.
+    expected = {
+        'runs': [('id','TEXT',1), ('owner','TEXT',0), ('body','TEXT',0)],
+        'thread_roots': [('thread','TEXT',1), ('root','TEXT',0)],
+        'panel_positions': [('run','TEXT',1), ('v','INTEGER',0),
+                            ('sequence','INTEGER',0), ('position','TEXT',0)],
+    }
+    return 'runs' in schema and all(compatible_table(db,table,columns)
+                                    for table,columns in expected.items() if table in schema)
+
+
 def prepare_target(db, existing, apply):
     if db is None:
         return set()
@@ -85,11 +134,12 @@ def prepare_target(db, existing, apply):
         db.execute('pragma journal_mode=wal').fetchone()
         db.execute('begin immediate')
         schema = tables(db)
-    need('runs' in schema, 'target_not_taskflow')
+    need(taskflow_runs(db, schema) or unbound_codex(db, schema), 'target_not_taskflow')
     # Recheck every owner under the same lock as the inserts. A successful
     # preview grants no permission to write to a subsequently busy ledger.
-    for key, body in db.execute('select id,body from runs'):
-        idle_run(key, body)
+    if 'runs' in schema:
+        for key, body in db.execute('select id,body from runs'):
+            idle_run(key, body)
     if apply:
         for sql in SCHEMA:
             db.execute(sql)
@@ -104,19 +154,25 @@ def migrate(source, target, *, apply=False, mapping=None):
     need((src/'ledger.db').is_file(), 'source_missing')
     ledger = dst/'ledger.db'
     existing = ledger.exists()
-    if existing and ledger.stat().st_size == 0:
+    if not existing or ledger.stat().st_size == 0:
         # BEGIN IMMEDIATE can leave only the empty file and its journal if
         # the first CREATE never committed. Do not adopt unrelated stores.
+        if dst.exists():
+            for item in dst.iterdir():
+                if item.name == '.taskflow-data':
+                    need(not item.is_symlink() and item.is_file() and
+                         item.stat().st_size == 0 and item.stat().st_nlink == 1, 'target_not_empty')
+                else:
+                    need(existing and item.name in ('ledger.db','ledger.db-journal'), 'target_not_empty')
         existing = False
-        need(all(p.name in ('ledger.db','ledger.db-journal') for p in dst.iterdir()),
-             'target_not_empty')
-    else:
-        need(existing or not dst.exists() or not any(dst.iterdir()), 'target_not_empty')
     bindings = ()
     new_owner = None
-    with closing(connect(src)) as old:
+    with closing(connect(src)) as old, ExitStack() as readers:
         schema = tables(old)
-        need('runs' in schema, 'not_taskflow_1x')
+        if unbound_codex(old, schema):
+            need(not mapping, 'no_matching_session')
+            return copy_snapshot(dst, existing, apply, (), (), None)
+        need(taskflow_runs(old, schema), 'not_taskflow_1x')
         where = ''
         params = ()
         if mapping:
@@ -137,7 +193,7 @@ def migrate(source, target, *, apply=False, mapping=None):
             for value, in old.execute('select root from thread_roots'):
                 need(Path(value).is_absolute(), 'remap_required')
                 separate(dst, Path(value).resolve())
-            bindings = old.execute('select thread,root from thread_roots')
+            bindings = readers.enter_context(closing(old.execute('select thread,root from thread_roots')))
 
         # Validate before creating the destination. Keep this read transaction
         # open for both passes, so even a WAL writer cannot change the snapshot.
@@ -154,7 +210,7 @@ def migrate(source, target, *, apply=False, mapping=None):
                      'from runs r left join panel_positions p on p.run=r.id')
         else:
             query = 'select r.id,r.owner,r.body,null,null,null,null from runs r'
-        rows = old.execute(query+where+' order by r.rowid', params)
+        rows = readers.enter_context(closing(old.execute(query+where+' order by r.rowid', params)))
         return copy_snapshot(dst, existing, apply, bindings, rows, new_owner)
 
 
@@ -171,7 +227,7 @@ def copy_snapshot(dst, existing, apply, bindings, rows, new_owner):
             prior = db.execute('select root from thread_roots where thread=?',(thread,)).fetchone() if 'thread_roots' in schema else None
             need(not prior or prior==(root,), 'binding_conflict')
             if apply and not prior:
-                db.execute('insert into thread_roots values (?,?)',(thread,root))
+                db.execute('insert or abort into thread_roots(thread,root) values (?,?)',(thread,root))
         for key, owner, body, pos_key, version, sequence, position in rows:
             runs += 1
             if new_owner is not None:
@@ -179,16 +235,17 @@ def copy_snapshot(dst, existing, apply, bindings, rows, new_owner):
             layout = (version, sequence, position) if pos_key is not None else None
             if layout is not None:
                 positions += 1
-            prior = db.execute('select owner,body from runs where id=?',(key,)).fetchone() if db else None
+            prior = db.execute('select owner,body from runs where id=?',(key,)).fetchone() if 'runs' in schema else None
             need(not prior or prior==(owner,body), 'run_conflict')
             pos = db.execute('select v,sequence,position from panel_positions where run=?',(key,)).fetchone() if 'panel_positions' in schema else None
             need(not pos or pos==layout, 'position_conflict')
             if not prior:
                 imported += 1
                 if apply:
-                    db.execute('insert into runs values (?,?,?)',(key,owner,body))
+                    db.execute('insert or abort into runs(id,owner,body) values (?,?,?)',(key,owner,body))
             if apply and not pos and layout is not None:
-                db.execute('insert into panel_positions values (?,?,?,?)',(key,*layout))
+                db.execute('insert or abort into panel_positions(run,v,sequence,position) values (?,?,?,?)',
+                           (key,*layout))
         if apply:
             need(db.execute('pragma quick_check').fetchall()==[('ok',)], 'target_integrity')
             db.commit()

@@ -3,14 +3,13 @@ import argparse
 import json
 import os
 from pathlib import Path
-import shutil
 import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT/'p1/codex/plugins/taskflow/src'
 sys.path[:0] = [str(ROOT/'tools'), str(SRC)]
-from build_codex import check_output, collect_tree, directory, read_file
+from build_codex import check_output, collect_tree, directory, read_file, staged_output
 from deployment import HARNESSES, PLUGIN_HOSTS, data_root, valid_profile
 from harness_guides import TARGETS, catalog, guide
 from harness_clients import client_files
@@ -128,28 +127,20 @@ def build(host, output, workspace, profile=None, *, archive=False):
     if archive:
         # Host importers expect the manifest at the ZIP root. The optional
         # configuration snippets point at a fixed directory, not an archive.
-        target.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-        fd = os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,'O_BINARY',0),0o600)
-        try:
-            with os.fdopen(fd,'wb') as stream, zipfile.ZipFile(stream,'w',zipfile.ZIP_DEFLATED) as package:
+        with staged_output(target, archive=True) as candidate:
+            with candidate.open('xb') as stream, zipfile.ZipFile(stream,'w',zipfile.ZIP_DEFLATED) as package:
                 for name,content in {**bundles[target],**files}.items():
                     if not name.startswith(('.kimi/','.kimi-code/','.codebuddy/','.workbuddy/')):
                         package.writestr(name,content)
-        except BaseException:
-            target.unlink(missing_ok=True)
-            raise
+            candidate.chmod(0o600)
         return [str(target)]
-    target.mkdir(mode=0o700,parents=True,exist_ok=False)
-    try:
+    with staged_output(target) as candidate:
         for folder,entries in bundles.items():
             for name,content in {**entries,**files}.items():
-                path = folder/name
+                path = candidate/folder.relative_to(target)/name
                 path.parent.mkdir(parents=True,exist_ok=True)
                 with path.open('xb') as stream:
                     stream.write(content)
-    except BaseException:
-        shutil.rmtree(target)
-        raise
     return [str(p) for p in bundles]
 
 

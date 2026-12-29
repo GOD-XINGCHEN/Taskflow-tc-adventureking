@@ -47,6 +47,7 @@ _MCP_SETTINGS = (
     (".devin/mcp_config.json", "devin", None),
     (".agents/mcp_config.json", "antigravity", None),
     (".roo/mcp.json", "roo", None),
+    (".trae/mcp.json", "trae", None),
     (".kilocode/mcp.json", "kilocode", None),
     ("mcp_config.json", "windsurf", None),
     ("cline_mcp_settings.json", "cline", None),
@@ -195,13 +196,14 @@ def _server(spec, root, token, opencode):
     }
 
 
-def _inspect(folder):
+def _inspect(folder, *, by_host):
     info = folder.lstat()
     if _link(info) or not stat.S_ISDIR(info.st_mode):
         raise ValueError
     root = folder.resolve(strict=True)
-    host, name, token = "", root.name, None
-    skills, servers, unsupported = {}, {}, set()
+    manifest_host, token = None, None
+    manifest_names = {}
+    skills, groups = {}, {}
     remaining = _MAX_ENTRIES
 
     def count():
@@ -210,9 +212,14 @@ def _inspect(folder):
         if remaining < 0:
             raise ValueError
 
-    def collect(mapping, placeholder=None, *, opencode=False):
+    def collect(owner, mapping, placeholder=None, *, opencode=False):
         if not isinstance(mapping, dict):
             raise ValueError
+        # Preview conflicts are local to a host. Export still selects by server
+        # name alone, so conflicting definitions across hosts must fail closed.
+        if not by_host and groups:
+            owner = next(iter(groups))
+        servers, unsupported = groups.setdefault(owner, ({}, set()))
         for key, spec in mapping.items():
             count()
             if not key.strip() or len(key) > 256 or key in unsupported:
@@ -228,15 +235,26 @@ def _inspect(folder):
                 servers[key] = server
 
     # Apply the same format restrictions when a manifest references a settings file.
-    settings = {root / relative: kind for relative, kind, _ in _MCP_SETTINGS}
-    if root.parent.name=='.kiro' and root.name=='settings':
-        settings[root/'mcp.json'] = 'kiro'
+    settings = {root / relative: (kind, placeholder) for relative, kind, placeholder in _MCP_SETTINGS}
+    # Installed scans start in the settings directory itself. Match the full
+    # directory suffix so e.g. an unrelated "settings" folder isn't Kiro.
+    for relative, kind, placeholder in _MCP_SETTINGS:
+        config = Path(relative)
+        if config.parent.parts and root.match(config.parent):
+            settings[root / config.name] = (kind, placeholder)
+    if root.parent.name == ".config" or root.parent == Path(os.getenv("XDG_CONFIG_HOME") or "."):
+        if root.name == "devin":
+            settings[root / "mcp_config.json"] = ("devin", None)
+        elif root.name == "agents":
+            settings[root / "mcp_config.json"] = ("antigravity", None)
+    if root == Path(os.getenv("KIMI_CODE_HOME") or "."):
+        settings[root / "mcp.json"] = ("kimi", None)
 
-    def read_servers(path, placeholder):
+    def read_servers(path, placeholder, owner=None):
         doc = _read(path)
-        kind = settings.get(path)
+        kind, default_placeholder = settings.get(path, (None, None))
         if kind is None:
-            collect(doc.get("mcpServers", doc.get("servers", {
+            collect(owner or "mcp", doc.get("mcpServers", doc.get("servers", {
                 k: v for k, v in doc.items() if k != "$schema"
             })), placeholder)
             return
@@ -244,15 +262,17 @@ def _inspect(folder):
         mapping = doc.get("mcpServers", {})
         if not isinstance(mapping, dict):
             raise ValueError
-        if kind == "kiro":
+        if kind == "kiro" and mapping:
             # Only QCoder's explicit stdio marker is equivalent to Kiro's default.
             # Leave any other transport in place for the field allowlist to reject.
-            for spec in mapping.values():
+            for key, spec in mapping.items():
+                host = kind
                 if isinstance(spec, dict) and spec.get("transport") == "stdio":
-                    kind = "qcoder"
+                    host = "qcoder"
                     del spec["transport"]
-        collect(mapping, placeholder)
-        return kind
+                collect(owner or host, {key: spec}, placeholder or default_placeholder)
+            return
+        collect(owner or kind, mapping, placeholder or default_placeholder)
 
     referenced = set()
     for kind, relative, placeholder in _MANIFESTS:
@@ -262,11 +282,12 @@ def _inspect(folder):
         manifest = _read(path)
         if kind=='agent-plugins' and manifest.get('$schema')=='https://antigravity.google/schemas/v1/plugin.json':
             kind = 'antigravity'
-        if not host:
-            host, token = kind, placeholder
-            name = manifest.get("name", name)
+        if not manifest_host:
+            manifest_host, token = kind, placeholder
+        name = manifest.get("name", root.name)
         if not isinstance(name, str) or not name.strip() or len(name) > 256:
             raise ValueError
+        manifest_names.setdefault(kind, name)
         mcp = manifest.get("mcpServers", {})
         if isinstance(mcp, str):
             if not mcp.endswith(".json"):
@@ -275,16 +296,15 @@ def _inspect(folder):
             if source is None:
                 raise ValueError
             if source not in referenced:
-                read_servers(source,placeholder)
+                read_servers(source, placeholder, kind)
                 referenced.add(source)
         else:
-            collect(mcp,placeholder)
+            collect(kind, mcp, placeholder)
 
-    if root.name=='.codex':
+    if root.name=='.codex' or root == Path(os.getenv('CODEX_HOME') or '.'):
         config = _candidate(root,'config.toml')
         if config is not None:
-            host = host or 'codex'
-            collect(_read(config).get('mcp_servers',{}))
+            collect('codex', _read(config).get('mcp_servers',{}))
 
     for relative in ('settings.json','settings.local.json','.zed/settings.json'):
         if relative=='settings.local.json' and root.name!='.qoder':
@@ -292,16 +312,15 @@ def _inspect(folder):
         config = _candidate(root,relative)
         if config is None or config in referenced:
             continue
+        if config in settings:
+            read_servers(config, None)
+            continue
         doc = _read(config)
-        if root.name in ('.qwen','.qoder') and relative!='.zed/settings.json':
-            host = host or root.name[1:]
-            collect(doc.get('mcpServers',{}))
-        elif 'context_servers' in doc:
-            host = host or 'zed'
-            collect(doc['context_servers'])
+        if 'context_servers' in doc:
+            collect('zed', doc['context_servers'])
 
     for relative, kind in (
-        (".mcp.json", "mcp"), ("mcp.json", "mcp"),
+        (".mcp.json", "mcp"), ("mcp.json", "vscode" if root.name == ".vscode" else "mcp"),
         (".vscode/mcp.json", "vscode"), ("opencode.json", "opencode"), ("opencode.jsonc", "opencode"),
         ("kilo.json", "kilocode"), ("kilo.jsonc", "kilocode"),
         (".kilo/kilo.json", "kilocode"), (".kilo/kilo.jsonc", "kilocode"),
@@ -310,22 +329,29 @@ def _inspect(folder):
         if path is None or path in referenced:
             continue
         if kind in ("opencode","kilocode"):
-            host = host or kind
             mcp = _read(path).get("mcp", {})
-            collect(mcp["servers"] if isinstance(mcp,dict) and isinstance(mcp.get("servers"),dict)
-                    and "command" not in mcp["servers"] else mcp, opencode=True)
+            nested = mcp.get("servers") if isinstance(mcp, dict) else None
+            # A direct server named "servers" can be remote and have no command.
+            # Field names can also be server names in a mapping of objects.
+            if isinstance(nested, dict) and (
+                nested.keys().isdisjoint({"command", "type", "url", "enabled", "timeout"})
+                or all(isinstance(spec, dict) for spec in nested.values())
+            ):
+                mcp = nested
+            collect(kind, mcp, opencode=True)
+        elif kind == "mcp":
+            read_servers(path, token, manifest_host)
         else:
-            detected = read_servers(path, token if kind == "mcp" else None)
-            host = host or detected or kind
+            read_servers(path, None, kind)
 
     for relative, _, placeholder in _MCP_SETTINGS:
         path = _candidate(root, relative)
         if path is None or path in referenced:
             continue
-        if relative=="mcp_config.json" and host=="antigravity":
-            placeholder = token
-        kind = read_servers(path, placeholder)
-        host = host or kind
+        if relative=="mcp_config.json" and manifest_host=="antigravity":
+            read_servers(path, token, manifest_host)
+        else:
+            read_servers(path, placeholder)
 
     if _candidate(root,"SKILL.md") is not None:
         skills[root.name] = "SKILL.md"
@@ -347,20 +373,30 @@ def _inspect(folder):
                 if _candidate(root, relative) is not None:
                     skills.setdefault(key, relative)
 
-    return {
-        "host": host or "skills",
-        "name": name,
-        "skills": dict(sorted(skills.items())),
+    if not groups:
+        groups["skills"] = ({}, set())
+    primary_name = manifest_names.get(manifest_host, root.name)
+    packages = [{
+        "host": owner,
+        "name": manifest_names.get(owner, primary_name),
+        "skills": {},
         "servers": servers,
         "unsupported": sorted(unsupported),
-    }
+    } for owner, (servers, unsupported) in groups.items()]
+    # Root skills belong to the primary package and should appear only once.
+    packages[0]["skills"] = dict(sorted(skills.items()))
+    return packages
 
 
-def inspect_package(folder: Path) -> dict:
-    """Preview an existing local plugin without reading Markdown or running code."""
+def _inspect_packages(folder: Path, *, by_host):
     try:
-        return _inspect(Path(folder))
+        return _inspect(Path(folder), by_host=by_host)
     except (OSError, ValueError, RecursionError, OverflowError):
         # Raise outside the handler so no parser or filesystem exception is retained.
         pass
     raise ValueError("Invalid or oversized plugin package")
+
+
+def inspect_package(folder: Path) -> dict:
+    """Preview an existing local plugin without reading Markdown or running code."""
+    return _inspect_packages(folder, by_host=False)[0]

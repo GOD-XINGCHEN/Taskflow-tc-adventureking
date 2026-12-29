@@ -2,12 +2,13 @@
 
 import argparse
 from collections.abc import Iterator
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import shutil
 import stat
 import sys
+import tempfile
 
 
 ROOT = Path(__file__).absolute().parents[1]
@@ -119,22 +120,35 @@ def check_output(target: Path, source: Path) -> None:
     raise FileExistsError(f"Output already exists: {target}")
 
 
+@contextmanager
+def staged_output(target: Path, *, archive: bool = False) -> Iterator[Path]:
+    """Build out of sight. Only a finished bundle may occupy the output name."""
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".tf-") as staging:
+        candidate = Path(staging) / "bundle"
+        if not archive:
+            candidate.mkdir(mode=0o700)
+        yield candidate
+        if os.path.lexists(target):
+            raise FileExistsError(f"Output already exists: {target}")
+        if archive and os.name != "nt":
+            os.link(candidate, target)
+        else:
+            os.rename(candidate, target)
+
+
 def build(output: Path) -> None:
     source = directory(ROOT, Path("p1/codex"))
     target = Path(os.path.abspath(output))
     check_output(target, source)
     # Finish reading and validating the small bundle before creating anything.
     files = collect_files(source)
-    target.mkdir(parents=True, exist_ok=False)
-    try:
+    with staged_output(target) as candidate:
         for relative, data in files.items():
-            path = target / relative
+            path = candidate / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("xb") as stream:
                 stream.write(data)
-    except BaseException:
-        shutil.rmtree(target)
-        raise
 
 
 def main() -> None:
