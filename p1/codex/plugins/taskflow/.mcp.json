@@ -14,6 +14,8 @@
       ],
       "env_vars": [
         "TASKFLOW_WORKSPACE",
+        "TASKFLOW_CODEX_STORE",
+        "TASKFLOW_LEGACY_ROOT",
         "LOCALAPPDATA",
         "TF_ENABLE_MODEL",
         "TF_CHAT_PORT",

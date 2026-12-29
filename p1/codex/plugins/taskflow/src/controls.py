@@ -8,6 +8,7 @@ def wait_for(engine,arg):
     until=time.monotonic()+(480 if park else seconds)
     while True:
         with engine.ro() as db:
+            engine.check_binding(db)
             s=engine.get(db,arg['id'])
             if 'v' in arg:need(type(arg['v'])==int and arg['v']==s['v'],'stale')
             if s['phase']!='running' or s.get('held') or any(x['manual'] for x in s['active'].values()) or time.monotonic()>=until:

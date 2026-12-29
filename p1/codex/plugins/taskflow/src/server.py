@@ -149,7 +149,10 @@ class Workspaces:
             self.db.execute('begin immediate')
             need(self.lookup(key)==prior,'workspace_changed')
             if old and root!=Path(old):
-                for body, in self.db.execute('select body from runs where owner=?',(digest([tid,old]),)):
+                import leases
+                owner=digest([tid,old])
+                leases.reap_stopped(self.db,self.store,owner)
+                for body, in self.db.execute('select body from runs where owner=?',(owner,)):
                     s=json.loads(body)
                     need(s['phase'] in ('stopped','rejected','rolled_back','delivered') and
                          not s.get('active') and not s.get('draining') and not s.get('pending'),
@@ -170,8 +173,14 @@ if __name__=='__main__':
     if opts.plugin:
         if opts.store or (opts.codex and opts.root):
             a.error('ambiguous workspace binding')
+        override=os.getenv('TASKFLOW_CODEX_STORE' if opts.codex else 'TASKFLOW_DSH_STORE')
+        if opts.codex and not opts.legacy_root:opts.legacy_root=os.getenv('TASKFLOW_LEGACY_ROOT')
         data=os.getenv('LOCALAPPDATA')
-        if data and Path(data).is_absolute():
+        if override is not None:
+            if not Path(override).is_absolute() or not (Path(override)/'ledger.db').is_file():
+                a.error('expected absolute path to an existing TaskFlow store')
+            opts.store=Path(override)
+        elif data and Path(data).is_absolute():
             opts.store=Path(data)/'TaskFlow'/'v1'/('codex' if opts.codex else 'dsh')
     elif (not opts.codex and not opts.root) or not opts.store:
         a.error('specify --root and --store')

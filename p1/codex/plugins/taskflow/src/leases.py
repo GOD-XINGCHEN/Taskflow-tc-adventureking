@@ -71,3 +71,17 @@ def reap(s,store=None):
         row.update(end=time.time(),exitObservedAfterRestart=True)
         s['events'].append(dict(event='orphan_exited',at=time.time(),v=s['v'],attempt=ticket))
 
+def reap_stopped(db,store,owner):
+    # Stopped runs never enter pump() again. Reap only confirmed exits under
+    # the same write lock as a restart or thread switch, preserving live leases.
+    import json
+    for key,body in db.execute('select id,body from runs where owner=?',(owner,)):
+        s=json.loads(body)
+        if s['phase'] not in ('stopped','rejected','rolled_back','delivered') or not s.get('draining'):
+            continue
+        count=len(s['draining'])
+        reap(s,store)
+        if len(s['draining'])!=count:
+            db.execute('update runs set body=? where id=? and owner=?',
+                       (json.dumps(s,ensure_ascii=False,separators=(',',':')),key,owner))
+

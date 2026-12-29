@@ -1,5 +1,7 @@
 # TaskFlow · Windows x64
 
+The development tree supports offline 1.x [ledger migration](docs/migration.md). Keep the existing host store or remap a completed session between Codex and DSH. The CLI previews changes by default. It never copies credentials or workspace grants.
+
 [中文](README.md) · [Release and checksums](https://github.com/tc-adventureking/Taskflow/releases/tag/v1.1.6)
 
 **TaskFlow 1.1.6.** Plan work in the current session, inspect dependencies, approve revisions and check delivered files. Finish older runs and disable duplicate integrations before installing. This release uses a separate ledger from 0.x.

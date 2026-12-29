@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import {mkdirSync,mkdtempSync,readFileSync,realpathSync,statSync} from 'node:fs'
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,statSync} from 'node:fs'
 import {join} from 'node:path'
 import {fileURLToPath,pathToFileURL} from 'node:url'
 import {Readable} from 'node:stream'
@@ -7,6 +7,9 @@ import {tmpdir} from 'node:os'
 const plugin=process.env.DSH_TF_PLUGIN||fileURLToPath(new URL('../',import.meta.url))
 const base=realpathSync(mkdtempSync(join(tmpdir(),'tf-dsh-check-')))
 process.env.LOCALAPPDATA=base
+process.env.XDG_DATA_HOME=base
+process.env.HOME=base
+delete process.env.TASKFLOW_DSH_STORE
 for(const key of Object.keys(process.env))if(key.startsWith('TF_'))delete process.env[key]
 process.env.TF_ENABLE_CODEX_WORKER='0'
 process.env.TF_ENABLE_AGENT_WORKER='0'
@@ -21,7 +24,10 @@ function directoryId(path){
 const {apply}=await import(pathToFileURL(join(plugin,'windows/pack/dsh/index.js')).href)
 const tools=new Map()
 let route,dispose
-apply({tools:{register(t){tools.set(t.name,t)}},webServer:{register(r){route=r;return ()=>{}}},effect(fn){dispose=fn()}})
+function start(){
+ apply({tools:{register(t){tools.set(t.name,t)}},webServer:{register(r){route=r;return ()=>{}}},effect(fn){dispose=fn()}})
+}
+start()
 const call=async(id,cwd,op,args={})=>JSON.parse(await tools.get('taskflow_'+op).execute(args,{agent:{session:{id,header:{cwd}}}}))
 async function board(id,query){
  const req=Object.assign(Readable.from([JSON.stringify({id,query})]),{method:'POST',socket:{remoteAddress:'127.0.0.1'},headers:{host:'localhost',origin:'dsh-app://app','content-type':'application/json','x-tf':'sidebar'}})
@@ -43,5 +49,17 @@ try{
  assert.deepEqual(await board('two',{op:'history'}),[])
  const {html}=await board('two',null)
  assert.equal(html,readFileSync(join(plugin,'p1/codex/plugins/taskflow/src/board.html'),'utf8'))
+ dispose()
+ const store=[join(base,'TaskFlow/v1/dsh'),join(base,'Library/Application Support/TaskFlow/v1/dsh')].find(p=>existsSync(join(p,'ledger.db')))
+ assert.ok(store)
+ process.env.TASKFLOW_DSH_STORE=store
+ process.env.LOCALAPPDATA=process.env.XDG_DATA_HOME=process.env.HOME=join(base,'another-profile')
+ start()
+ assert.equal((await call('one',a,'history'))[0].id,run.id)
+ assert.deepEqual(await call('two',b,'history'),[])
+ assert.equal(existsSync(join(base,'another-profile')),false)
  console.log('PASS project roots, missing/changed cwd, isolated history, DSH route',html.includes('elk-layered')?'ELK':'legacy',html.length)
-}finally{dispose()}
+}finally{
+ dispose()
+ rmSync(base,{recursive:true,force:true,maxRetries:5})
+}
